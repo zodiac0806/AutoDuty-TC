@@ -399,6 +399,13 @@ public sealed partial class AutoDuty
         _pendingStopNeedsHelp    = needsHelp;
     }
 
+    /// <summary>王步驟重來用完仍沒打下來:停在這一步交給玩家。刻意不跳過,理由同卡住第 4 階不跳王步。</summary>
+    internal void StopAtBossStep()
+    {
+        MarkSelfStop("A boss was still not defeated after retries, so AutoDuty stopped at the boss step. Please take over.", needsHelp: true);
+        Stage = Stage.Stopped;
+    }
+
     /// <summary>
     /// 記下一次死亡；這一場的死亡數到了 <see cref="Configuration.StopAfterDeathsInDuty"/> 就停下 AutoDuty 並回 true。
     /// </summary>

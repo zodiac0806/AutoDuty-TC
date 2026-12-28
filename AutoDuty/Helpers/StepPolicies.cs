@@ -35,6 +35,23 @@ namespace AutoDuty.Helpers
         /// </summary>
         internal static bool BossSwitchDone(bool bossPresent, bool bossInCombat, bool bossDead) => bossPresent && (bossInCombat || bossDead);
 
+        /// <summary>王步驟打完沒打下來時最多再重來幾次，用完就停在這一步。</summary>
+        internal const int BossStepMaxRetries = 2;
+
+        /// <summary>
+        /// 王步驟脫戰後，這隻王算不算打完。脫戰、逾時、物件不見都不單獨算數。
+        /// 選中的王還在且活著：可選取＝沒打完；打過之後變成不可選取＝劇情退場，算完。
+        /// 選中的王不在（或根本沒選到）：王點附近還有活著的首領＝沒打完，否則放行（中途續跑）。
+        /// </summary>
+        internal static bool BossStepDone(bool dutyComplete, bool sawChosenDead, bool chosenPresentAlive, bool chosenTargetable, bool engaged, bool liveBossNearPoint)
+        {
+            if (dutyComplete || sawChosenDead)
+                return true;
+            if (chosenPresentAlive)
+                return engaged && !chosenTargetable;
+            return !liveBossNearPoint;
+        }
+
         /// <summary>
         /// 等開關變成可選取時，可不可以不等、直接當成做完。要有「門已經開了」的證據才跳；
         /// 只是暫時不可選取（<paramref name="doorOpened"/> 為 false，含讀不到）就繼續等。

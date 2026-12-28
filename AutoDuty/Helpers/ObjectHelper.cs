@@ -87,6 +87,52 @@ namespace AutoDuty.Helpers
 
         internal static IBattleChara? GetBossObject(int radius = 100) => GetObjectsByRadius(radius)?.OfType<IBattleChara>().FirstOrDefault(b => IsBossFromIcon(b) || BossMod_IPCSubscriber.HasModuleByDataId(b.BaseId));
 
+        /// <summary>
+        /// 王步驟用的選王：只收活著的敵人；有首領圖示的優先，其次離王點近的。
+        /// BMR 也替雜兵群寫模組（例：披雪大冰壁的冰元精），只看「有模組」會在小怪區選到雜兵。
+        /// <paramref name="pointRadius"/> &gt; 0 且王點非零時，另限離王點這麼近。
+        /// </summary>
+        internal static IBattleChara? GetBossObjectForStep(Vector3 bossPoint, float playerRadius, float pointRadius)
+        {
+            bool hasPoint = bossPoint != Vector3.Zero;
+            IBattleChara? best = null;
+            bool bestIcon = false;
+            float bestDist = float.MaxValue;
+            foreach (IGameObject o in Svc.Objects)
+            {
+                if (o is not IBattleNpc { BattleNpcKind: BattleNpcSubKind.Enemy, IsDead: false } npc || GetDistanceToPlayer(o) > playerRadius)
+                    continue;
+                bool icon = IsBossFromIcon(npc);
+                if (!icon && !BossMod_IPCSubscriber.HasModuleByDataId(npc.BaseId))
+                    continue;
+                float dist = hasPoint ? Vector3.Distance(npc.Position, bossPoint) : GetDistanceToPlayer(o);
+                if (hasPoint && pointRadius > 0 && dist > pointRadius)
+                    continue;
+                if (best == null || (icon && !bestIcon) || (icon == bestIcon && dist < bestDist))
+                {
+                    best = npc;
+                    bestIcon = icon;
+                    bestDist = dist;
+                }
+            }
+            return best;
+        }
+
+        /// <summary>王點附近（<paramref name="pointRadius"/> 內）是否還有活著、而且是首領圖示或與 <paramref name="baseId"/> 同種的敵人。</summary>
+        internal static bool LiveBossNearPoint(Vector3 bossPoint, float pointRadius, uint baseId)
+        {
+            bool hasPoint = bossPoint != Vector3.Zero;
+            foreach (IGameObject o in Svc.Objects)
+            {
+                if (o is not IBattleNpc { BattleNpcKind: BattleNpcSubKind.Enemy, IsDead: false } npc
+                    || (hasPoint ? Vector3.Distance(npc.Position, bossPoint) : GetDistanceToPlayer(o)) > pointRadius)
+                    continue;
+                if ((baseId != 0 && npc.BaseId == baseId) || IsBossFromIcon(npc))
+                    return true;
+            }
+            return false;
+        }
+
         internal static unsafe float GetDistanceToPlayer(IGameObject gameObject) => GetDistanceToPlayer(gameObject.Position);
 
         internal static unsafe float GetDistanceToPlayer(Vector3 v3) => Vector3.Distance(v3, Player.GameObject->Position);

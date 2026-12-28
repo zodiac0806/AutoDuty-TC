@@ -276,9 +276,10 @@ public sealed partial class AutoDuty
 
         if (EzThrottler.Throttle("BossChecker", 25) && PathAction.Name.Equals("Boss") && PathAction.Position != Vector3.Zero && ObjectHelper.BelowDistanceToPlayer(PathAction.Position, 50, 10))
         {
-            BossObject = ObjectHelper.GetBossObject(25);
+            BossObject = ObjectHelper.GetBossObjectForStep(PathAction.Position, 25, 25);
             if (BossObject != null)
             {
+                ActionsManager.LogBossPick("移動中", Indexer, PathAction.Position, BossObject);
                 VNavmesh_IPCSubscriber.Path_Stop();
                 Stage = Stage.Action;
                 return;
@@ -445,9 +446,10 @@ public sealed partial class AutoDuty
 
         if (PathAction.Name.Equals("Boss") && PathAction.Position != Vector3.Zero && ObjectHelper.GetDistanceToPlayer(PathAction.Position) < 50)
         {
-            BossObject = ObjectHelper.GetBossObject(25);
+            BossObject = ObjectHelper.GetBossObjectForStep(PathAction.Position, 25, 25);
             if (BossObject != null)
             {
+                ActionsManager.LogBossPick("等戰鬥中", Indexer, PathAction.Position, BossObject);
                 VNavmesh_IPCSubscriber.Path_Stop();
                 Stage = Stage.Action;
                 return;

@@ -9,6 +9,7 @@ using ECommons.Automation;
 using ECommons.Automation.LegacyTaskManager;
 using ECommons.DalamudServices;
 using ECommons.GameFunctions;
+using ECommons.LanguageHelpers;
 using ECommons.Throttlers;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Component.GUI;
@@ -1463,6 +1464,111 @@ namespace AutoDuty.Managers
             return true;
         }
 
+        // 一個王步驟一份;只存 id,物件每次重查。
+        private sealed class BossFightState(int index, PathAction step)
+        {
+            public readonly int        Index = index;
+            public readonly PathAction Step  = step;
+            public int    Retries;
+            public ulong  ChosenId;
+            public uint   ChosenBaseId;
+            public bool   Engaged;
+            public bool   SawDead;
+
+            public void Remember(IBattleChara? boss)
+            {
+                if (boss == null || boss.GameObjectId == ChosenId)
+                    return;
+                ChosenId     = boss.GameObjectId;
+                ChosenBaseId = boss.BaseId;
+                SawDead      = false;
+            }
+
+            public void Observe()
+            {
+                if (Svc.Condition[ConditionFlag.InCombat])
+                    Engaged = true;
+                IBattleChara? boss = Plugin.BossObject;
+                if (boss == null)
+                    return;
+                Remember(boss);
+                if (boss.IsDead)
+                    SawDead = true;
+            }
+
+            public void ResetAttempt()
+            {
+                ChosenId     = 0;
+                ChosenBaseId = 0;
+                Engaged      = false;
+                SawDead      = false;
+            }
+        }
+
+        private static (int Index, ulong Id) _lastBossPickLogged = (-1, 0);
+
+        /// <summary>選王診斷:同一步同一隻只記一次;附上舊規則會選誰,好對照選錯怪的回報。</summary>
+        internal static void LogBossPick(string where, int index, Vector3 bossPoint, IGameObject? pick)
+        {
+            ulong id = pick?.GameObjectId ?? 0;
+            if (_lastBossPickLogged == (index, id))
+                return;
+            _lastBossPickLogged = (index, id);
+            Svc.Log.Information($"[Boss] 第 {index} 步選王({where}):選中 {DescribeBossObject(pick, bossPoint)};舊規則(玩家 25 米內第一個有首領圖示或 BMR 模組)會選 {DescribeBossObject(GetBossObject(25), bossPoint)}。");
+        }
+
+        internal static string DescribeBossObject(IGameObject? o, Vector3 bossPoint)
+        {
+            if (o == null)
+                return "（無）";
+            // 玩家角色名不進 log。
+            string name = o is Dalamud.Game.ClientState.Objects.SubKinds.IPlayerCharacter ? "玩家" : o.Name.TextValue;
+            string toPoint = bossPoint == Vector3.Zero ? "?" : Vector3.Distance(o.Position, bossPoint).ToString("F1");
+            return $"「{name}」BaseId {o.BaseId}、距玩家 {GetDistanceToPlayer(o):F1} 米、距王點 {toPoint} 米、{(o.IsDead ? "已倒下" : "活著")}、{(o.IsTargetable ? "可選取" : "不可選取")}、"
+                   + $"首領圖示={IsBossFromIcon(o)}、BMR 模組={BossMod_IPCSubscriber.HasModuleByDataId(o.BaseId)}";
+        }
+
+        /// <summary>王步驟脫戰後的完成判定:打完才放行;沒打完就重來,重來用完停在這一步。</summary>
+        private bool? VerifyBossStep(BossFightState fight, Action retry)
+        {
+            // 死亡交給 DeathHelper(它會清掉任務),這裡不搶著判。
+            if (DeathHelper.DeathState != PlayerLifeState.Alive)
+                return false;
+
+            fight.Observe();
+            IBattleChara? chosen       = fight.ChosenId != 0 ? Svc.Objects.SearchById(fight.ChosenId) as IBattleChara : null;
+            bool          presentAlive = chosen is { IsDead: false };
+            bool          targetable   = chosen?.IsTargetable ?? false;
+            bool          liveNear     = LiveBossNearPoint(fight.Step.Position, BossLiveCheckRadius, fight.ChosenBaseId);
+            bool          dutyComplete = Plugin.DutyState == DutyState.DutyComplete;
+            bool          done         = StepPolicies.BossStepDone(dutyComplete, fight.SawDead, presentAlive, targetable, fight.Engaged, liveNear);
+
+            string chosenText = chosen != null ? DescribeBossObject(chosen, fight.Step.Position)
+                                : fight.ChosenId != 0 ? $"BaseId {fight.ChosenBaseId}(已不在物件表)" : "（沒選到）";
+            Svc.Log.Information($"[Boss] 第 {fight.Index} 步王戰結束判定(第 {fight.Retries + 1} 次):選中 {chosenText};進過戰鬥={fight.Engaged}、看到倒下={fight.SawDead}、"
+                                + $"副本完成={dutyComplete}、王點 {BossLiveCheckRadius:F0} 米內還有活著的首領={liveNear};目前目標 {DescribeBossObject(Svc.Targets.Target, fight.Step.Position)}"
+                                + $" ⇒ {(done ? "算打完,往下走" : "沒打完")}。");
+            if (done)
+                return true;
+
+            if (fight.Retries < StepPolicies.BossStepMaxRetries)
+            {
+                fight.Retries++;
+                fight.ResetAttempt();
+                Plugin.BossObject = null;
+                Svc.Log.Information($"[Boss] 第 {fight.Index} 步首領還沒打下來,重新靠近並選王(第 {fight.Retries}／{StepPolicies.BossStepMaxRetries} 次重來)。");
+                retry();
+                return true;
+            }
+
+            Svc.Log.Information($"[Boss] 第 {fight.Index} 步重來 {StepPolicies.BossStepMaxRetries} 次後首領仍沒打下來,停在這一步等玩家接手。");
+            Svc.Chat.Print("Boss step ?? (??): the boss was still not defeated after ?? retries. AutoDuty stopped at this step; please take over.".Loc(fight.Index, fight.Step.Note, StepPolicies.BossStepMaxRetries), "AutoDuty");
+            Plugin.StopAtBossStep();
+            return true;
+        }
+
+        private const float BossLiveCheckRadius = 25f;
+
         public void Boss(PathAction action)
         {
             Svc.Log.Info($"Starting Action Boss: {Plugin.BossObject?.Name.TextValue ?? "null"}");
@@ -1471,24 +1577,55 @@ namespace AutoDuty.Managers
             HashSet<ulong>? preFightCoffers = null;
             Plugin.SkipTreasureCoffer = false;
             StopForCombat(new PathAction() { Arguments = ["true", "noWait"] });
-            var approach = new ApproachRetry();
-            _taskManager.Enqueue(() => BossMoveCheck(action.Position, approach), "Boss-MoveCheck");
-            if (Plugin.BossObject == null)
-                _taskManager.Enqueue(() => (Plugin.BossObject = GetBossObject()) != null, "Boss-GetBossObject");
-            _taskManager.Enqueue(() => Plugin.Action = $"Boss: {Plugin.BossObject?.Name.TextValue ?? ""}", "Boss-SetActionVar");
-            _taskManager.Enqueue(() => Svc.Targets.Target = Plugin.BossObject, "Boss-SetTarget");
-            _taskManager.Enqueue(() =>
-            {
-                if (!Svc.Condition[ConditionFlag.InCombat])
-                    return false;
-                // 只撿王的寶箱:王還活著時就在場的寶箱不會是這隻王的。確認不了王還活著就不記,照舊全撿。
-                if (Plugin.Configuration.LootTreasure && Plugin.Configuration.LootBossTreasureOnly && GetBossObject() is { IsDead: false })
-                    preFightCoffers = GetObjectsByObjectKind(Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Treasure)?.Select(x => x.GameObjectId).ToHashSet();
-                return true;
-            }, "Boss-WaitInCombat");
-            var urgent = new UrgentAddState();
-            _taskManager.Enqueue(() => BossCheck(urgent), int.MaxValue, "Boss-BossCheck");
+            var fight = new BossFightState(Plugin.Indexer, action);
+            EnqueueBossAttempt(immediate: false);
             _taskManager.Enqueue(() => { Plugin.BossObject = null; }, "Boss-ClearBossObject");
+
+            // 重來時用 EnqueueImmediate 插在後面的清王／撿寶之前。
+            void EnqueueBossAttempt(bool immediate)
+            {
+                void Add(Func<bool?> task, string name, int timeLimitMs = 0)
+                {
+                    if (immediate)
+                    {
+                        if (timeLimitMs > 0) _taskManager.EnqueueImmediate(task, timeLimitMs, name);
+                        else _taskManager.EnqueueImmediate(task, name);
+                    }
+                    else if (timeLimitMs > 0) _taskManager.Enqueue(task, timeLimitMs, name);
+                    else _taskManager.Enqueue(task, name);
+                }
+
+                var approach = new ApproachRetry();
+                var urgent = new UrgentAddState();
+                Add(() => BossMoveCheck(action.Position, approach), "Boss-MoveCheck");
+                Add(() =>
+                {
+                    if (Plugin.BossObject == null && (Plugin.BossObject = GetBossObjectForStep(action.Position, 100, 0)) == null)
+                        return false;
+                    LogBossPick("開打前", fight.Index, action.Position, Plugin.BossObject);
+                    return true;
+                }, "Boss-GetBossObject");
+                Add(() => { Plugin.Action = $"Boss: {Plugin.BossObject?.Name.TextValue ?? ""}"; return true; }, "Boss-SetActionVar");
+                Add(() =>
+                {
+                    Svc.Targets.Target = Plugin.BossObject;
+                    fight.Remember(Plugin.BossObject);
+                    Svc.Log.Information($"[Boss] 第 {fight.Index} 步設目標(第 {fight.Retries + 1} 次):預期 {DescribeBossObject(Plugin.BossObject, action.Position)};實際目標 {DescribeBossObject(Svc.Targets.Target, action.Position)}。");
+                    return true;
+                }, "Boss-SetTarget");
+                Add(() =>
+                {
+                    fight.Observe();
+                    if (!Svc.Condition[ConditionFlag.InCombat])
+                        return false;
+                    // 只撿王的寶箱:王還活著時就在場的寶箱不會是這隻王的。確認不了王還活著就不記,照舊全撿。
+                    if (Plugin.Configuration.LootTreasure && Plugin.Configuration.LootBossTreasureOnly && GetBossObject() is { IsDead: false })
+                        preFightCoffers = GetObjectsByObjectKind(Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Treasure)?.Select(x => x.GameObjectId).ToHashSet();
+                    return true;
+                }, "Boss-WaitInCombat");
+                Add(() => { fight.Observe(); return BossCheck(urgent); }, "Boss-BossCheck", int.MaxValue);
+                Add(() => VerifyBossStep(fight, () => EnqueueBossAttempt(immediate: true)), "Boss-Verify");
+            }
 
             if (Plugin.Configuration.LootTreasure)
             {
