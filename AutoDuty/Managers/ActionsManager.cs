@@ -1399,6 +1399,9 @@ namespace AutoDuty.Managers
 
         // 收 GameObjectId 而不是 IGameObject:清單是在前一幀建的,IObjectTable 的包裝是
         // 每格共用、存取時就地改寫 Address ⇒ 跨幀持有會靜默換人或懸空。id 在建清單那一幀抄走。
+        // 一個王步驟只提示一次「寶箱沒開」。
+        private bool _bossChestSkipNotified;
+
         private void BossLoot(List<ulong>? objectIds, int index)
         {
             if (objectIds == null || objectIds.Count < 1)
@@ -1426,6 +1429,11 @@ namespace AutoDuty.Managers
                     if (VNavmesh_IPCSubscriber.Path_IsRunning())
                         VNavmesh_IPCSubscriber.Path_Stop();
                     Svc.Log.Information($"[BossLoot] 寶箱 {chestId:X} {(approach.GaveUp ? "走不過去" : "移動逾時還沒走到")},不開它、直接往下走。");
+                    if (!_bossChestSkipNotified)
+                    {
+                        _bossChestSkipNotified = true;
+                        Svc.Chat.Print("Could not reach a boss treasure coffer, so it was left unopened and the route continues.".Loc(), "AutoDuty");
+                    }
                 }
 
                 _taskManager.Enqueue(() =>
@@ -1576,6 +1584,7 @@ namespace AutoDuty.Managers
             List<ulong>? treasureCofferObjects = null;
             HashSet<ulong>? preFightCoffers = null;
             Plugin.SkipTreasureCoffer = false;
+            _bossChestSkipNotified = false;
             StopForCombat(new PathAction() { Arguments = ["true", "noWait"] });
             var fight = new BossFightState(Plugin.Indexer, action);
             EnqueueBossAttempt(immediate: false);
@@ -1647,7 +1656,10 @@ namespace AutoDuty.Managers
                                             + $"(沒有撿寶點時會撿的玩家 50 米內有 {nearPlayer} 個)。");
                     }
                     else
+                    {
                         treasureCofferObjects = GetObjectsByObjectKind(Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Treasure)?.Where(x => BelowDistanceToPlayer(x.Position, 50, 10)).Select(x => x.GameObjectId).ToList();
+                        Svc.Log.Information($"[BossLoot] 王步驟「{action.Note}」玩家 50 米內找到 {treasureCofferObjects?.Count ?? 0} 個寶箱。");
+                    }
                     int excluded = treasureCofferObjects == null ? 0 : BossLootLogic.ExcludePreFight(treasureCofferObjects, preFightCoffers);
                     if (excluded > 0)
                         Svc.Log.Information($"[BossLoot] 只撿王的寶箱:略過王戰開始時就在場的 {excluded} 個寶箱。");

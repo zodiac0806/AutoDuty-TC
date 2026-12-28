@@ -701,7 +701,10 @@ public sealed partial class AutoDuty
 
                 _checkFinishingWaitSince = null;
                 if (ExitDutyHelper.State != ActionState.Running)
+                {
+                    Svc.Log.Information($"[CheckFinishing] 退出副本(最後一輪自動離開={Configuration.AutoExitDuty}、第 {CurrentLoop}／{GetEffectiveLoopTimes()} 輪、排程={plannerRun}、DutyState={this.DutyState})。");
                     ExitDuty();
+                }
                 if (Configuration.AutoManageRotationPluginState && !Configuration.UsingAlternativeRotationPlugin)
                     SetRotationPluginSettings(false);
                 if (Configuration.AutoManageBossModAISettings) 
@@ -710,6 +713,16 @@ public sealed partial class AutoDuty
         }
         else if (Stage != Stage.Stopped)
         {
+            // 副本完成事件常在最後一王的王步驟還在跑時進來;這時停會清掉排好的撿寶。
+            // 等路線跑完由 DoneNavigating 再叫一次,與上面退本分支的 Navigating 閘門相同。
+            if (StepPolicies.StopShouldWaitForPath(this.States.HasFlag(PluginState.Navigating), Indexer, Actions.Count))
+            {
+                Svc.Log.Information($"[CheckFinishing] 副本完成時路線還在跑(第 {Indexer}／{Actions.Count} 步、Action='{Action}'),等跑完(含王後撿寶)再停;"
+                                    + $"最後一輪自動離開={Configuration.AutoExitDuty}、第 {CurrentLoop}／{GetEffectiveLoopTimes()} 輪,所以跑完後是停下、不退本。");
+                return;
+            }
+
+            Svc.Log.Information($"[CheckFinishing] 停下、不退本:最後一輪自動離開={Configuration.AutoExitDuty}、第 {CurrentLoop}／{GetEffectiveLoopTimes()} 輪、排程={plannerRun}、DutyState={this.DutyState}。");
             // 已停止時不再設一次 Stopped：setter 每次都整套重跑 StopAndResetALL，會關掉使用者之後自己開的循環插件。
             // 這一條不經過 LoopsCompleteActions(),所以既有的完成音效在這裡本來就不會響。
             if (StepPolicies.PathEndNeedsHelp(_autoSkippedStepsThisDuty, this.DutyState == DutyState.DutyComplete))

@@ -35,6 +35,9 @@ namespace AutoDuty.Helpers
         /// </summary>
         internal static bool BossSwitchDone(bool bossPresent, bool bossInCombat, bool bossDead) => bossPresent && (bossInCombat || bossDead);
 
+        /// <summary>不退本的收尾（最後一輪、沒勾自動離開）要不要先等路線跑完：副本完成事件可能在最後一王的撿寶之前進來。</summary>
+        internal static bool StopShouldWaitForPath(bool navigating, int indexer, int count) => navigating && count > 0 && indexer < count;
+
         /// <summary>王步驟打完沒打下來時最多再重來幾次，用完就停在這一步。</summary>
         internal const int BossStepMaxRetries = 2;
 
