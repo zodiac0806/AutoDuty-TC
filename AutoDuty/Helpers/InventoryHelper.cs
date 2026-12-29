@@ -95,18 +95,11 @@ namespace AutoDuty.Helpers
         /// 依序掃過 <paramref name="types"/> 列出的容器，找出第一個空格；全部都沒有空格就回 <see langword="false"/>。
         /// </summary>
         /// <remarks>
-        /// 🔴 原本回 <c>(InventoryType, ushort)</c>，用 <c>slot &gt; 0</c> 判「這個容器有空格」——
-        /// <b>哨兵值 0 與合法的第 0 格撞值</b>。槽位索引的值域是 <c>0 .. Size-1</c>（<c>Size</c> 是
-        /// <c>int</c> 且非負），<b>0 永遠是合法索引</b>，所以 <c>ushort</c> 裡根本沒有可用來當「找不到」的值。
+        /// 🔴 <b>「找不到」不能用槽位值表示</b>：槽位索引的值域是 <c>0 .. Size-1</c>（<c>Size</c> 是
+        /// <c>int</c> 且非負），<b>0 永遠是合法索引</b>，拿 <c>slot &gt; 0</c> 判「這個容器有空格」
+        /// 會把第一個空格剛好是第 0 格的背包判成「沒有空格」而跳過。
         /// <para>
-        /// 實際後果：某個背包的第一個空格剛好是第 0 格時，該背包會被判成「沒有空格」而跳過；
-        /// 四個背包都是這種狀況就整組回報失敗。呼叫端 <c>AutoEquipHelper</c> 已經先用
-        /// <c>GetEmptySlotsInBag() &gt;= 1</c> 確認過背包有空位，於是走進那句
-        /// <c>"no empty inventory slot found.. somehow"</c> —— 那個 <c>somehow</c> 就是這個 bug 的徵狀。
-        /// </para>
-        /// <para>
-        /// 🔑 修法不是把哨兵換成另一個值，而是<b>讓「找不到」根本無法用 slot 表示</b>：
-        /// 成功與否走回傳的 <c>bool</c>，<c>out</c> 的槽位只在回 <see langword="true"/> 時有意義。
+        /// 🔑 所以成功與否走回傳的 <c>bool</c>，<c>out</c> 的槽位只在回 <see langword="true"/> 時有意義。
         /// 這也與本檔既有的 <see cref="TryGetContainer"/>／<see cref="TryGetItem"/> 一致。
         /// </para>
         /// </remarks>
@@ -158,7 +151,7 @@ namespace AutoDuty.Helpers
         /// <remarks>
         /// 🔴 除了容器判空，這裡還補上 <c>Size</c> 上界：索引有幾個呼叫端是從別的外掛的 IPC
         /// （Gearsetter 的建議清單）拿來的，<b>不是我們自己算的</b>。越界讀到的是相鄰記憶體
-        /// 而不是 null，失敗形式完全靜默 —— 這與艦隊裡那個實機爆過兩千多次的「半套邊界檢查」同形。
+        /// 而不是 null，失敗形式完全靜默。
         /// </remarks>
         internal static bool TryGetItem(InventoryType type, int index, out InventoryItem item)
         {
@@ -173,10 +166,10 @@ namespace AutoDuty.Helpers
         /// 找出 <paramref name="container"/> 裡第一個空格；容器讀不到、或掃完都沒有空格就回 <see langword="false"/>。
         /// </summary>
         /// <remarks>
-        /// 🔴 原本回 <c>ushort</c> 並拿 <b>0</b> 當「找不到」，但 0 同時是合法的第 0 格 ——
-        /// 三種結果（容器讀不到／沒有空格／第 0 格是空的）壓在同一個值上，呼叫端分不出來。
-        /// 現在「找不到」由回傳的 <c>bool</c> 表示，<paramref name="slot"/> 只在回
-        /// <see langword="true"/> 時有意義，第 0 格因此能被正常回報。
+        /// 🔴 「找不到」由回傳的 <c>bool</c> 表示，不拿 <b>0</b> 當哨兵：0 同時是合法的第 0 格，
+        /// 否則三種結果（容器讀不到／沒有空格／第 0 格是空的）壓在同一個值上，呼叫端分不出來。
+        /// <paramref name="slot"/> 只在回
+        /// <see langword="true"/> 時有意義。
         /// <para>
         /// fail-closed 的方向不變：容器取不到就當成「這個容器沒有可用空格」，
         /// 讓呼叫端跳過而不是對著讀不到的資料搬東西。
@@ -197,25 +190,9 @@ namespace AutoDuty.Helpers
             return false;
         }
 
-        // 🔴 原本是手寫指標算術的裸讀:*(ushort*)((nint)(AgentStatus.Instance()) + 48)。
-        //    它繞過了 ->,所以「有沒有判空」在原始碼上完全看不出來,但危險程度更高:
-        //    AgentStatus.Instance() 是 [Agent] 產生器產出的取得子,本體即
-        //    「agentModule == null ? null : GetAgentByInternalId(...)」,兩層都能合法回 null,
-        //    而 null 時這一行會去讀位址 0x30(0 + 48)—— AccessViolationException,
-        //    corrupted-state exception,try/catch 攔不到,遊戲直接被帶走。
-        // fail-closed:讀不到就回 0。三個呼叫端對 0 的反應都是「裝備等級不足」——
-        //    ContentHelper.cs:173 會把該副本濾掉、MainTab 的 < 370 判斷會成立,
-        //    也就是保守地不去報名,而不是在未知狀態下宣稱夠格。
-        internal static ushort CurrentItemLevel
-        {
-            get
-            {
-                AgentStatus* agentStatus = AgentStatus.Instance();
-                if (agentStatus == null)
-                    return 0;
-                return *(ushort*)((nint)agentStatus + 48);
-            }
-        }
+        // 讀伺服器送來、角色視窗顯示的那個平均品級（具名欄位）；刻意不讀角色視窗代理人裡的副本，那份的刷新有條件、可能落後。
+        // UIState.Instance() 是靜態位址、不回 null。呼叫端把 0 當「裝備等級不足」＝保守地不報名。
+        internal static ushort CurrentItemLevel => UIState.Instance()->CurrentItemLevel;
 
         /*internal unsafe static uint CurrentItemLevelUI()
         {
@@ -275,9 +252,8 @@ namespace AutoDuty.Helpers
         /// <c>Condition / 300f &lt;= percent</c> —— 回 <c>default</c> 等於<b>斷言「裝備全損、該去修了」</b>，
         /// 會讓修理流程照著根本沒讀到的資料動作。呼叫端要分得出「讀不到」與「真的很低」。
         /// <para>
-        /// 🔴 迴圈上界原本寫死 13，沒有對 <c>Size</c> 做任何檢查。這裡夾成 <c>min(13, Size)</c>：
-        /// 正常情況下裝備容器就是 14 格，行為與原本逐字相同；只有在容器還沒配置滿時才會少讀，
-        /// 而那正是原本會讀到相鄰記憶體的情況。
+        /// 🔴 迴圈上界 <c>min(13, Size)</c>：裝備容器 14 格，最後一格（索引 13）是靈魂水晶，
+        /// 沒有耐久也不能修理，刻意不看；夾 <c>Size</c> 是為了容器還沒配置滿時不讀到相鄰記憶體。
         /// </para>
         /// </remarks>
         internal static bool TryGetLowestEquippedItem(out InventoryItem lowest)
@@ -318,10 +294,9 @@ namespace AutoDuty.Helpers
             IEnumerable<InventoryItem> items = [];
             foreach (InventoryType type in types)
             {
-                // 🔴 原本是 `InventoryContainer container = *InventoryManager...GetInventoryContainer(type);`
-                //    —— **前置的 `*` 解參考**，取得器合法回 null 時就是直接讀位址 0。
-                //    這個形狀特別陰：它沒有 `->`，所以所有以 `->` 為軸的判空掃描都看不到它。
-                //    取不到就跳過這個容器，與下面 `IsLoaded == false` 走的是同一條路（行為不變）。
+                // 🔴 取得器合法回 null:不可以寫成 `*InventoryManager...GetInventoryContainer(type)` 這種**前置的 `*` 解參考**，
+                //    那是直接讀位址 0，而且它沒有 `->`，所有以 `->` 為軸的判空掃描都看不到它。
+                //    取不到就跳過這個容器，與下面 `IsLoaded == false` 走的是同一條路。
                 if (!TryGetContainer(type, out InventoryContainer* containerPtr)) continue;
                 InventoryContainer container = *containerPtr;
                 if(container.IsLoaded)
@@ -337,7 +312,6 @@ namespace AutoDuty.Helpers
         internal static bool CanRepair() => CanRepair(Plugin.Configuration.AutoRepairPct);// && (!Plugin.Configuration.AutoRepairSelf || CanRepairItem(LowestEquippedItem().GetItemId()));
         // 🔑 fail-closed 的方向是「這一輪不修」：讀不到裝備容器時回 false，讓下一輪重判，
         //    而不是在未知狀態下宣稱該去修理（那會讓自動化真的跑去修理 NPC、花掉暗物質）。
-        //    容器讀得到時的算式與原本逐字相同，既有行為沒有改變。
         internal static bool CanRepair(uint percent) => TryGetLowestEquippedItem(out InventoryItem lowest) && (lowest.Condition / 300f) <= percent;// && (!Plugin.Configuration.AutoRepairSelf || CanRepairItem(LowestEquippedItem().GetItemId()));
 
         //artisan

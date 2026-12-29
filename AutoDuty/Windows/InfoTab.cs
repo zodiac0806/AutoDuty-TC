@@ -1,4 +1,5 @@
-﻿using ECommons;
+﻿using AutoDuty.Helpers;
+using ECommons;
 using ECommons.ImGuiMethods;
 using ECommons.LanguageHelpers;
 using Dalamud.Bindings.ImGui;
@@ -12,15 +13,15 @@ namespace AutoDuty.Windows
     {
         /// <summary>
         /// AutoDuty 會透過 IPC 使用的外掛,對應到**本艦隊 feed 裡的**版本。
-        ///
+        /// <para>
         /// 🔴 這裡刻意**不做自動安裝**(上游 Helpers/PluginInstaller.cs 用
         /// DalamudReflector.AddPlugin 直接裝)。原因:上游那份清單指的是國際服 API15 的
         /// 儲存庫,而其中 AutoRetainer / WrathCombo / Lifestream / BossMod 與本艦隊的
         /// fork **同 InternalName** ⇒ 自動安裝會把使用者的台服 fork 換成 API15 版本,
         /// 直接壞掉。改成只開啟網頁,由使用者自己決定裝什麼。
-        ///
-        /// ⚠️ 本清單只列本 feed 真的有的。上游清單裡的 RotationSolver / Stylist /
-        /// AntiAfkKick / PandorasBox / GlamourLog 本 feed 沒有,不列,避免把人導去國際服版本。
+        /// </para>
+        /// <para>⚠️ 本清單只列本 feed 真的有的。上游清單裡的 RotationSolver / Stylist /
+        /// AntiAfkKick / PandorasBox / GlamourLog 本 feed 沒有,不列,避免把人導去國際服版本。</para>
         /// </summary>
         private static readonly (string internalName, string display, string repoUrl)[] fleetPlugins =
         [
@@ -38,8 +39,8 @@ namespace AutoDuty.Windows
         private static void DrawFleetPluginList()
         {
             ImGui.NewLine();
-            ImGuiEx.TextWrapped("AutoDuty works with the plugins below. These links point at this fleet's own Traditional Chinese forks - AutoDuty will not install anything for you, because installing the international builds would replace your fork of the same plugin with a version that does not work here.".Loc());
-            ImGui.NewLine();
+            ImGui.TextUnformatted("Related plugins".Loc());
+            ImGuiHelper.HelpMarkerAllowWhenDisabled("AutoDuty works with the plugins below. These links point at this fleet's own Traditional Chinese forks - AutoDuty will not install anything for you, because installing the international builds would replace your fork of the same plugin with a version that does not work here.".Loc());
 
             if (!ImGui.BeginTable("##FleetPlugins", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH))
                 return;
@@ -47,8 +48,8 @@ namespace AutoDuty.Windows
             try
             {
                 ImGui.TableSetupColumn("##Name",   ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("##Status", ImGuiTableColumnFlags.WidthFixed, 130 * Dalamud.Interface.Utility.ImGuiHelpers.GlobalScale);
-                ImGui.TableSetupColumn("##Open",   ImGuiTableColumnFlags.WidthFixed, 90 * Dalamud.Interface.Utility.ImGuiHelpers.GlobalScale);
+                ImGui.TableSetupColumn("##Status", ImGuiTableColumnFlags.WidthFixed, 130f.Scale());
+                ImGui.TableSetupColumn("##Open",   ImGuiTableColumnFlags.WidthFixed, 90f.Scale());
 
                 foreach ((string internalName, string display, string repoUrl) in fleetPlugins)
                 {
@@ -83,8 +84,8 @@ namespace AutoDuty.Windows
         }
 
         static string infoUrl = "https://docs.google.com/spreadsheets/d/151RlpqRcCpiD_VbQn6Duf-u-S71EP7d0mx3j1PDNoNA";
-        // 🔴 指向本 fork 的 issues:原上游 ffxivcode/AutoDuty 已於 2026-01 封存,
-        // 送去那裡的回報不會有人處理。
+        // 🔴 指向本 fork 的 issues:送去上游的回報
+        // 不會有人處理台服的問題。
         static string gitIssueUrl = "https://github.com/ffxiv-tc-port/AutoDuty/issues";
         static string punishDiscordUrl = "https://discord.com/channels/1001823907193552978/1236757595738476725";
         static string ffxivcodeDiscordUrl = "https://discord.com/channels/1241050921732014090/1273374407653462017";
@@ -95,17 +96,15 @@ namespace AutoDuty.Windows
             if (MainWindow.CurrentTabName != "Info")
                 MainWindow.CurrentTabName = "Info";
             ImGui.NewLine();
-            ImGuiEx.TextWrapped("For assistance with general setup for both AutoDuty and it's dependencies, be sure to check out the setup guide below for more information:".Loc());
-            ImGui.NewLine();
             ImGui.SetCursorPosX((ImGui.GetContentRegionAvail().X - ImGui.CalcTextSize("Information and Setup".Loc()).X) / 2);
             if (ImGui.Button("Information and Setup".Loc()))
                 Process.Start("explorer.exe", infoUrl);
-            ImGui.NewLine();
-            ImGuiEx.TextWrapped("The above guide also has information on the status of each path, such as Path maturity, module maturity, and general consistency of each path. You can also review additional notes or considerations, that may need to be made on your part for successful looping. For requests, issues, or contributions to AD, please use the AutoDuty Github to open an issue:".Loc());
+            ImGuiHelper.HelpMarkerAllowWhenDisabled("For assistance with general setup for both AutoDuty and it's dependencies, be sure to check out the setup guide below for more information:".Loc());
             ImGui.NewLine();
             ImGui.SetCursorPosX((ImGui.GetContentRegionAvail().X - ImGui.CalcTextSize("GitHub Issues".Loc()).X) / 2);
             if (ImGui.Button("GitHub Issues".Loc()))
                 Process.Start("explorer.exe", gitIssueUrl);
+            ImGuiHelper.HelpMarkerAllowWhenDisabled("The above guide also has information on the status of each path, such as Path maturity, module maturity, and general consistency of each path. You can also review additional notes or considerations, that may need to be made on your part for successful looping. For requests, issues, or contributions to AD, please use the AutoDuty Github to open an issue:".Loc());
             ImGui.NewLine();
             ImGuiEx.TextCentered("For everything else, join the discord!".Loc());
             ImGui.NewLine();

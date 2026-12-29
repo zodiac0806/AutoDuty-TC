@@ -19,10 +19,8 @@ internal unsafe class OverrideAFK
         if (uiModule == null)
             return;
 
-        // AFK 計時器住在 InputTimerModule,取得子是 UIModule 虛擬表的槽位 56。
-        // 原本這裡自己寫死 uiModuleVtbl[55],那是 GetGroupPoseStampModule()
-        // ——差一槽,四個 0 全寫進了別的模組。改走 FFXIVClientStructs 的具名
-        // 取得子,槽位由 CS 維護,不再自己猜。
+        // AFK 計時器住在 InputTimerModule:走 FFXIVClientStructs 的具名取得子,槽位由 CS 維護,
+        // 不要自己寫死虛擬表槽位(差一槽就是把 0 寫進別的模組)。
         var module = uiModule->GetInputTimerModule();
         if (module == null)
             return;

@@ -13,7 +13,7 @@
     <_PreviousBuildNumber Condition="Exists('$(BuildNumberFile)')">$([System.IO.File]::ReadAllText('$(BuildNumberFile)').Trim())</_PreviousBuildNumber>
     <_PreviousBuildNumber Condition="'$(_PreviousBuildNumber)' == ''">0</_PreviousBuildNumber>
     <BuildNumber>$([MSBuild]::Add($(_PreviousBuildNumber), 1))</BuildNumber>
-    <VersionPrefix>7.15.1</VersionPrefix>
+    <VersionPrefix>7.30.0</VersionPrefix>
     <Version>$(VersionPrefix).$(BuildNumber)</Version>
     <AssemblyVersion>$(Version)</AssemblyVersion>
     <FileVersion>$(Version)</FileVersion>
@@ -97,4 +97,20 @@
       <LastGenOutput>Resources.Designer.cs</LastGenOutput>
     </EmbeddedResource>
   </ItemGroup>
+
+  <!-- ECommons 的文件註解檔 ECommons.xml 執行期用不到：不複製進輸出目錄，出貨包也就不帶它（ECommons.pdb 照留，崩潰堆疊行號要用）。 -->
+  <Target Name="ExcludeECommonsXmlDoc" AfterTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <_ECommonsXmlDoc Include="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)%(Extension)' == 'ECommons.xml'" />
+      <ReferenceCopyLocalPaths Remove="@(_ECommonsXmlDoc)" />
+    </ItemGroup>
+  </Target>
+
+  <!-- ECommons.IPC 的文件註解檔 ECommons.IPC.xml 執行期用不到：不複製進輸出目錄，出貨包也就不帶它（ECommons.IPC.pdb 照留，崩潰堆疊行號要用）。 -->
+  <Target Name="ExcludeECommonsIPCXmlDoc" AfterTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <_ECommonsIPCXmlDoc Include="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)%(Extension)' == 'ECommons.IPC.xml'" />
+      <ReferenceCopyLocalPaths Remove="@(_ECommonsIPCXmlDoc)" />
+    </ItemGroup>
+  </Target>
 </Project>

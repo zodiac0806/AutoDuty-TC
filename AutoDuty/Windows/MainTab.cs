@@ -1,5 +1,6 @@
 ﻿using AutoDuty.Helpers;
 using AutoDuty.IPC;
+using Dalamud.Interface.Colors;
 using Dalamud.Interface.Components;
 using Dalamud.Interface.Utility.Raii;
 using ECommons;
@@ -13,6 +14,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using TcUiKit;
 
 namespace AutoDuty.Windows
 {
@@ -54,10 +56,36 @@ namespace AutoDuty.Windows
         private static int _currentStepIndex = -1;
         // 「找不到路徑檔」訊息裡給使用者看的網址。指向本 fork,與實際下載來源
         // (GitHubHelper.PathRepoBaseUrl)保持同一個 repo/分支。
-        private static readonly string _pathsURL = "https://github.com/ffxiv-tc-port/AutoDuty/tree/tc-7.20/AutoDuty/Paths";
+        private static readonly string _pathsURL = "https://github.com/ffxiv-tc-port/AutoDuty/tree/tc-7.30/AutoDuty/Paths";
 
         // New search text field for filtering duties
         private static string _searchText = string.Empty;
+
+        // 「原因不明」＝DescribeCannotRun 與 CanRun 不同步；每個副本只記一次，hover 每幀都會進來。
+        private static readonly HashSet<uint> _unknownReasonLogged = [];
+
+        // 只在 hover 時呼叫，DescribeCannotRun 不在每幀對每列算。
+        private static void DrawDutyRowTooltip(Content content, bool canRun, short level)
+        {
+            using var tooltip = ImRaii.Tooltip();
+            if (!canRun)
+            {
+                var (reason, known) = content.DescribeCannotRun(level);
+                ImGui.TextColored(known ? ImGuiColors.DalamudOrange : ImGuiColors.DalamudGrey, reason);
+                if (!known && _unknownReasonLogged.Add(content.TerritoryType))
+                    Svc.Log.Information($"[AutoDuty] 副本清單：{content.Name} ({content.TerritoryType}) 不能執行，但 DescribeCannotRun 找不到原因（與 CanRun 不同步）");
+            }
+            ImGui.TextDisabled("TerritoryType: ??".Loc(content.TerritoryType));
+        }
+
+        // 列上一行警示＋說明圖示，全文放 tooltip；兩者都可能畫在停用區段裡，所以用 kit（停用中也出得來、全亮）。
+        private static void DrawWarningLine(TcTone tone, string shortText, string detail)
+        {
+            var hovered = TcUi.Status(tone, shortText);
+            hovered |= TcUi.InfoMarker();
+            if (hovered)
+                TcUi.Tooltip(detail);
+        }
 
         internal static void Draw()
         {
@@ -78,14 +106,8 @@ namespace AutoDuty.Windows
                 // Set the width of the search box to the calculated width
                 ImGui.SetNextItemWidth(inputMaxWidth);
                 
+                // 不就地改寫輸入框內容：比對端自己 Trim＋不分大小寫，使用者打的字照原樣留著。
                 ImGui.InputTextWithHint("##search", "Search duties...".Loc(), ref _searchText, (int)inputMaxLength);
-
-                // Apply filtering based on the search text
-                if (_searchText.Length > 0)
-                {
-                    // Trim and convert to lowercase for case-insensitive search
-                    _searchText = _searchText.Trim().ToLower();
-                }
             }
 
             static void DrawPathSelection()
@@ -149,15 +171,23 @@ namespace AutoDuty.Windows
                                         Plugin.LoadPath();
                                     }
                                 }
-                                if (ImGui.IsItemHovered() && !path.Value.PathFile.Meta.Notes.All(x => x.IsNullOrEmpty()))
+                                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && !path.Value.PathFile.Meta.Notes.All(x => x.IsNullOrEmpty()))
+                                {
+                                    // 預設旗標判不到 hover ⇒ 項目停用中：只有那時推回 Alpha 1，免得停用區段把說明框壓淡。
+                                    using var fullAlpha = ImRaii.PushStyle(ImGuiStyleVar.Alpha, 1f, !ImGui.IsItemHovered(ImGuiHoveredFlags.None));
                                     ImGui.SetTooltip(string.Join("\n", path.Value.PathFile.Meta.Notes));
+                                }
                             }
                             ImGui.EndCombo();
                         }
                         ImGui.PopItemWidth();
                         
-                        if (ImGui.IsItemHovered() && !curPaths[curPath].PathFile.Meta.Notes.All(x => x.IsNullOrEmpty()))
+                        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && !curPaths[curPath].PathFile.Meta.Notes.All(x => x.IsNullOrEmpty()))
+                        {
+                            // 預設旗標判不到 hover ⇒ 項目停用中：只有那時推回 Alpha 1，免得停用區段把說明框壓淡。
+                            using var fullAlpha = ImRaii.PushStyle(ImGuiStyleVar.Alpha, 1f, !ImGui.IsItemHovered(ImGuiHoveredFlags.None));
                             ImGui.SetTooltip(string.Join("\n", curPaths[curPath].PathFile.Meta.Notes));
+                        }
                         
                     }
                 }
@@ -225,9 +255,13 @@ namespace AutoDuty.Windows
 
                         if ((VNavmesh_IPCSubscriber.IsEnabled || Plugin.Configuration.UsingAlternativeMovementPlugin) && (BossMod_IPCSubscriber.IsEnabled || Plugin.Configuration.UsingAlternativeBossPlugin) && (ReflectionHelper.RotationSolver_Reflection.RotationSolverEnabled || BossMod_IPCSubscriber.IsEnabled || Plugin.Configuration.UsingAlternativeRotationPlugin))
                         {
-                            foreach (var item in Plugin.Actions.Select((Value, Index) => (Value, Index)))
+                            var actions = Plugin.Actions;
+                            for (int index = 0; index < actions.Count; index++)
                             {
-                                item.Value.DrawCustomText(item.Index, () => ItemClicked(item));
+                                // 點擊在整列畫完才處理：顏色在列首就定了，結果與逐段當場處理相同，且不必每列配一個委派。
+                                ImGui.NewLine();
+                                if (actions[index].DrawCustomTextSegments(index, true))
+                                    ItemClicked((actions[index], index));
                                 //var text = item.Value.Name.StartsWith("<--", StringComparison.InvariantCultureIgnoreCase) ? item.Value.Note : $"{item.Value.ToCustomString()}";
                                 ////////////////////////////////////////////////////////////////
                             }
@@ -244,16 +278,21 @@ namespace AutoDuty.Windows
                                 ImGui.SetScrollY(_currentStepIndex);
                             }
                             if (Plugin.InDungeon && Plugin.Actions.Count < 1 && !ContentPathsManager.DictionaryPaths.ContainsKey(Plugin.CurrentTerritoryContent.TerritoryType))
-                                ImGui.TextColored(new Vector4(0, 255, 0, 1), "No Path file was found for:\n??\n(??.json)\nin the Paths Folder:\n??\nPlease download from:\n??\nor Create in the Build Tab".Loc(TerritoryName.GetTerritoryName(Plugin.CurrentTerritoryContent.TerritoryType).Split('|')[1].Trim(), Plugin.CurrentTerritoryContent.TerritoryType, Plugin.PathsDirectory.FullName.Replace('\\', '/'), _pathsURL));
+                            {
+                                var hovered = TcUi.Status(TcTone.Warning, "No path file for this duty".Loc());
+                                hovered |= TcUi.InfoMarker();
+                                if (hovered)
+                                    TcUi.Tooltip("No Path file was found for:\n??\n(??.json)\nin the Paths Folder:\n??\nPlease download from:\n??\nor Create in the Build Tab".Loc(TerritoryName.GetTerritoryName(Plugin.CurrentTerritoryContent.TerritoryType).Split('|')[1].Trim(), Plugin.CurrentTerritoryContent.TerritoryType, Plugin.PathsDirectory.FullName.Replace('\\', '/'), _pathsURL));
+                            }
                         }
                         else
                         {
                             if (!VNavmesh_IPCSubscriber.IsEnabled && !Plugin.Configuration.UsingAlternativeMovementPlugin)
-                                ImGui.TextColored(new Vector4(255, 0, 0, 1), "AutoDuty Requires VNavmesh plugin to be Installed and Loaded\nPlease add 3rd party repo:\nhttps://raw.githubusercontent.com/ffxiv-tc-port/DalamudPluginsTC/main/repo.json".Loc());
+                                DrawWarningLine(TcTone.Error, "Requires vnavmesh (not installed or not loaded)".Loc(), "AutoDuty Requires VNavmesh plugin to be Installed and Loaded\nPlease add 3rd party repo:\nhttps://raw.githubusercontent.com/ffxiv-tc-port/DalamudPluginsTC/main/repo.json".Loc());
                             if (!BossMod_IPCSubscriber.IsEnabled && !Plugin.Configuration.UsingAlternativeBossPlugin)
-                                ImGui.TextColored(new Vector4(255, 0, 0, 1), "AutoDuty Requires BossMod plugin to be Installed and Loaded\nPlease add 3rd party repo:\nhttps://raw.githubusercontent.com/ffxiv-tc-port/DalamudPluginsTC/main/repo.json".Loc());
+                                DrawWarningLine(TcTone.Error, "Requires BossMod (not installed or not loaded)".Loc(), "AutoDuty Requires BossMod plugin to be Installed and Loaded\nPlease add 3rd party repo:\nhttps://raw.githubusercontent.com/ffxiv-tc-port/DalamudPluginsTC/main/repo.json".Loc());
                             if (!Wrath_IPCSubscriber.IsEnabled && !ReflectionHelper.RotationSolver_Reflection.RotationSolverEnabled && !BossMod_IPCSubscriber.IsEnabled && !Plugin.Configuration.UsingAlternativeRotationPlugin)
-                                ImGui.TextColored(new Vector4(255, 0, 0, 1), "AutoDuty Requires a Rotation plugin to be Installed and Loaded (Either Wrath Combo, Rotation Solver Reborn, or BossMod AutoRotation)".Loc());
+                                DrawWarningLine(TcTone.Error, "Requires a rotation plugin (none installed or loaded)".Loc(), "AutoDuty Requires a Rotation plugin to be Installed and Loaded (Either Wrath Combo, Rotation Solver Reborn, or BossMod AutoRotation)".Loc());
                         }
                         ImGui.EndListBox();
                     }
@@ -382,9 +421,9 @@ namespace AutoDuty.Windows
                             ImGui.PopItemWidth();
 
                             if (Plugin.Configuration.DutyModeEnum != DutyMode.Trust)
-                                ImGuiComponents.HelpMarker("Leveling Mode will queue you for the most CONSISTENT dungeon considering your lvl + Ilvl. \nIt will NOT always queue you for the highest level dungeon, it follows our stable dungeon list instead.".Loc());
+                                ImGuiHelper.HelpMarkerAllowWhenDisabled("Leveling Mode will queue you for the most CONSISTENT dungeon considering your lvl + Ilvl. \nIt will NOT always queue you for the highest level dungeon, it follows our stable dungeon list instead.".Loc());
                             else
-                                ImGuiComponents.HelpMarker("TRUST Leveling Mode will queue you for the most CONSISTENT dungeon considering your lvl + Ilvl, as well as the LOWEST LEVEL trust members you have, in an attempt to level them all equally.\nIt will NOT always queue you for the highest level dungeon, it follows our stable dungeon list instead.".Loc());
+                                ImGuiHelper.HelpMarkerAllowWhenDisabled("TRUST Leveling Mode will queue you for the most CONSISTENT dungeon considering your lvl + Ilvl, as well as the LOWEST LEVEL trust members you have, in an attempt to level them all equally.\nIt will NOT always queue you for the highest level dungeon, it follows our stable dungeon list instead.".Loc());
                         }
 
                         if (Plugin.Configuration.DutyModeEnum == DutyMode.Support && levelingMode == LevelingMode.Support)
@@ -527,13 +566,14 @@ namespace AutoDuty.Windows
                                     if (dictionary.Count > 0 && PlayerHelper.IsReady)
                                     {
                                         short level = PlayerHelper.GetCurrentLevelFromSheet();
+                                        string search = _searchText.Trim();
                                         foreach ((uint _, Content? content) in dictionary)
                                         {
-                                            // Apply search filter
-                                            if (!string.IsNullOrWhiteSpace(_searchText) && !content.Name.ToLower().Contains(_searchText))
-                                                continue;  // Skip duties that do not match the search text
+                                            if (search.Length > 0 && !content.Name.Contains(search, StringComparison.OrdinalIgnoreCase))
+                                                continue;
 
                                             bool canRun = content.CanRun(level);
+                                            bool rowHovered = false;
                                             using (ImRaii.Disabled(!canRun))
                                             {
                                                 if (Plugin.Configuration.HideUnavailableDuties && !canRun)
@@ -546,7 +586,7 @@ namespace AutoDuty.Windows
                                                     ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0, 1, 1, 1));
                                                 try
                                                 {
-                                                    if (ImGui.Selectable("L?? (??) ??".Loc(content.ClassJobLevelRequired, content.TerritoryType, content.Name), isSelected))
+                                                    if (ImGui.Selectable("L?? ??".Loc(content.ClassJobLevelRequired, content.Name), isSelected))
                                                     {
                                                         SelectedDuty = content;
 
@@ -579,7 +619,11 @@ namespace AutoDuty.Windows
                                                 {
                                                     // no-op: selection handled above
                                                 }
+                                                rowHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
                                             }
+                                            // 停用區段結束後才畫，說明框才不會跟著變暗。
+                                            if (rowHovered)
+                                                DrawDutyRowTooltip(content, canRun, level);
                                         }
                                     }
                                     else
@@ -603,9 +647,9 @@ namespace AutoDuty.Windows
                     else
                     {
                         if (!VNavmesh_IPCSubscriber.IsEnabled)
-                            ImGuiEx.TextWrapped(new Vector4(255, 0, 0, 1), "AutoDuty requires vnavmesh plugin to be installed and loaded for proper navigation and movement. Please add 3rd party repo:\nhttps://raw.githubusercontent.com/ffxiv-tc-port/DalamudPluginsTC/main/repo.json".Loc());
+                            DrawWarningLine(TcTone.Error, "Requires vnavmesh (not installed or not loaded)".Loc(), "AutoDuty requires vnavmesh plugin to be installed and loaded for proper navigation and movement. Please add 3rd party repo:\nhttps://raw.githubusercontent.com/ffxiv-tc-port/DalamudPluginsTC/main/repo.json".Loc());
                         if (!BossMod_IPCSubscriber.IsEnabled)
-                            ImGuiEx.TextWrapped(new Vector4(255, 0, 0, 1), "AutoDuty requires BossMod plugin to be installed and loaded for proper mechanic handling. Please add 3rd party repo:\nhttps://raw.githubusercontent.com/ffxiv-tc-port/DalamudPluginsTC/main/repo.json".Loc());
+                            DrawWarningLine(TcTone.Error, "Requires BossMod (not installed or not loaded)".Loc(), "AutoDuty requires BossMod plugin to be installed and loaded for proper mechanic handling. Please add 3rd party repo:\nhttps://raw.githubusercontent.com/ffxiv-tc-port/DalamudPluginsTC/main/repo.json".Loc());
                     }
                     ImGui.EndListBox();
                 }

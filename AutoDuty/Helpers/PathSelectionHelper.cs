@@ -19,7 +19,7 @@ namespace AutoDuty.Helpers
                     foreach (Job job in Enum.GetValues<Job>())
                     {
                         // SelectPath 在容器沒有任何可用路徑時回 null(該副本的路徑檔全部解析失敗)。
-                        // 舊寫法的 ! 只關掉了編譯器警告,實際會 NRE。沒有路徑就整個迴圈不必再跑。
+                        // 沒有路徑就整個迴圈不必再跑。
                         ContentPathsManager.DutyPath? selected = container.SelectPath(out _, job);
                         if (selected == null)
                             break;

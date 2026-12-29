@@ -60,21 +60,16 @@ namespace AutoDuty.Helpers
         /// 「視窗可見、但 IsAddonReady 仍不過」連續多少個 framework tick 之後,不管怎樣都再送一次 <c>Show()</c>。
         /// </summary>
         /// <remarks>
-        /// 🔴 <b>這是我們加的逃生口,不是社群修正原本的一部分。</b>社群修正
-        /// (okaminico/AutoDuty-1@d8067980)把「可見但未就緒」時的 <c>Show()</c> 整個拿掉,
-        /// 理由是<b>懷疑</b>每幀重複 <c>Show()</c> 會打斷視窗自己的載入流程 —— 作者原文寫的就是「懷疑」,
-        /// 那是假設不是證明。假設要是不成立(真正卡住的原因是那扇窗<b>需要</b>再被推一次),
-        /// 照抄就等於新增一種卡法:「可見但永遠不就緒」時我們從此再也不送 <c>Show()</c>,
-        /// 那條路徑會一路空轉到 <see cref="TimeOut"/>(60 秒)為止。
+        /// 🔴 <b>逃生口</b>:「可見但未就緒」時不每幀重複 <c>Show()</c>,是基於<b>懷疑</b>它會打斷視窗自己的載入流程 ——
+        /// 那是假設不是證明。假設要是不成立(真正卡住的原因是那扇窗<b>需要</b>再被推一次),完全不送就等於新增一種卡法:
+        /// 「可見但永遠不就緒」時那條路徑會一路空轉到 <see cref="TimeOut"/>(60 秒)為止。
         /// <para>
-        /// 所以改成「絕大多數時間不送、隔夠久還是送一次」:社群修正想要的效果(不要每幀洗它)完整保留 ——
-        /// 每幀約 100 次/秒降到約 0.33 次/秒,少三個數量級,視窗有充裕時間把載入跑完;
+        /// 所以是「絕大多數時間不送、隔夠久還是送一次」:視窗有充裕時間把載入跑完,
         /// 而假設不成立時仍然會週期性重推,不會卡死。這與 <see cref="ExitPressSettleFrames"/> 是同一條原則:
         /// <b>把「未證實的假設」改成「假設不成立也不會卡死」</b>。
         /// </para>
         /// <para>
-        /// 📌 換算:使用者機器實測 <b>10.07 毫秒/幀</b>(n=290),300 幀 ≈ <b>3.0 秒</b>,
-        /// 在 60 秒 <see cref="TimeOut"/> 內約可重推 19 次。
+        /// 📌 換算:約 10 毫秒/幀時 300 幀 ≈ 3 秒,在 60 秒 <see cref="TimeOut"/> 內約可重推 19 次。
         /// 🔴 數的是 framework tick(<see cref="AddonPressGuard.CurrentFrame"/>)不是繪製幀,
         /// 理由同 <see cref="ExitPressSettleFrames"/>:繪製幀在過場動畫期間完全停住。
         /// </para>
@@ -119,49 +114,23 @@ namespace AutoDuty.Helpers
         /// 因為 <c>UpdateBase()</c> 在副本裡會直接 <c>Stop()</c>)。
         /// </summary>
         /// <remarks>
-        /// 🔴🔴 <b>原本的寫法是本外掛最危險的一段</b>:同一幀裡對 ContentsFinderMenu 連送兩個 callback、
-        /// 再對 SelectYesno 送一個,而且<b>零節流、零「按過了」狀態</b> ——
-        /// 退本確認按下之後、伺服器回應之前的<b>每一幀</b>都會再按一次。
-        /// 確認框「正在關閉中」的那幾幀 <c>TryGetAddonByName</c> 仍拿得到實例、
-        /// <c>IsAddonReady</c> 三關也全過,再送 callback 就是原生 AccessViolation
-        /// (corrupted-state exception,<c>try</c>/<c>catch</c> 攔不到,遊戲當場關閉)。
-        /// <para>改動有四點,正常路徑的第一次動作與原本逐一相同:</para>
-        /// <list type="number">
-        /// <item>
-        /// <b>SelectYesno 最優先、處理完這一幀就結束。</b>原本是先動 ContentsFinderMenu 再回頭按確認框;
-        /// 現在確認框一出現就只做這件事,不會在同一幀又去碰那扇<b>已經進入關閉流程</b>的選單。
-        /// </item>
-        /// <item>
-        /// <b>補上 <c>TryGetAddonByName</c> 的回傳值檢查與 <c>IsAddonReady</c>。</b>
-        /// 原本 SelectYesno 那次取窗<b>回傳值連接都沒接</b>,取不到時 out 參數是 null 就直接往下送
-        /// (靠 <c>FireCallBack</c> 內部判空才沒炸),而且完全沒驗窗就緒。
-        /// </item>
-        /// <item>
-        /// <b><c>Show()</c> 只在窗還沒開的時候呼叫。</b>原本每一幀都無條件推同一扇已經開著的窗。
-        /// </item>
-        /// <item>
-        /// <b><c>(false, -2)</c> 關窗那一發改成「隔幾幀之後、確定上一發沒生效」才送。</b>
-        /// 原本 <c>(true, 0)</c>(選「退出」)與 <c>(false, -2)</c>(關窗)是同一幀無條件連送 ——
-        /// 而 <c>Callback.Fire</c> 是<b>同步</b>的,第一發回來時那扇選單可能已經在關了,
-        /// 第二發就落在危險窗口正中央。
+        /// 🔴🔴 零節流、零「按過了」狀態地每幀送 callback 是致命的:確認框「正在關閉中」的那幾幀
+        /// <c>TryGetAddonByName</c> 仍拿得到實例、<c>IsAddonReady</c> 三關也全過,再送 callback 就是原生 AccessViolation
+        /// (corrupted-state exception,<c>try</c>/<c>catch</c> 攔不到,遊戲當場關閉)。所以順序是:
         /// <para>
-        /// 🔴 中間版本改成「同一幀看確認框有沒有出現」來判斷第一發有沒有生效,那等於押注
-        /// 「SelectYesno 一定在同一幀就已經進了 addon 清單」—— <b>這件事沒有任何離線證據</b>,
-        /// 假設不成立(下一次 UI update 才進清單)就變成<b>每一次</b>都在危險窗口正中央補一發。
-        /// 現在不再依賴那個假設:改成隔 <see cref="ExitPressSettleFrames"/> 幀之後回頭看,
-        /// 那扇選單<b>還是同一個實例、而且還開著</b>(這期間任何一幀出現確認框都會先被 ① 接走)
-        /// 才算「上一發什麼都沒發生」。關閉中的危險窗口只有幾幀,這個判斷點遠在它之外,
-        /// <b>不管確認框是哪一幀才出現,都不會落在危險窗口裡</b>。
+        /// ① <b>SelectYesno 最優先、處理完這一幀就結束</b>,不在同一幀又去碰那扇<b>已經進入關閉流程</b>的選單。
+        /// ② <b><c>Show()</c> 只在窗還沒開的時候呼叫</b>(可見但未就緒時見 <see cref="NotReadyEscapeFrames"/>)。
+        /// ③ <b><c>(false, -2)</c> 關窗那一發「隔幾幀之後、確定上一發沒生效」才送</b>:<c>Callback.Fire</c> 是<b>同步</b>的,
+        /// <c>(true, 0)</c>(選「退出」)回來時那扇選單可能已經在關了,同一幀連送第二發就落在危險窗口正中央。
+        /// ④ 選「退出」,送出前過 <see cref="AddonPressGuard"/>。
         /// </para>
-        /// </item>
-        /// </list>
+        /// <para>
+        /// 🔴 判「上一發有沒有生效」刻意不依賴「SelectYesno 在同一幀就已經進了 addon 清單」——<b>這件事沒有任何離線證據</b>。
+        /// 隔 <see cref="ExitPressSettleFrames"/> 幀之後回頭看,那扇選單<b>還是同一個實例、而且還開著</b>
+        /// (這期間任何一幀出現確認框都會先被 ① 接走)才算「上一發什麼都沒發生」。
+        /// </para>
         /// 📌 選單真的關不掉也不會留著:<see cref="AddonsToClose"/> 已經列了 ContentsFinderMenu,
         /// <c>ActiveHelperBase.HelperStopUpdate</c> 停止時會用 <c>Close(true)</c> 收掉它。
-        /// <para>
-        /// 📌 <b>社群修正</b>:分支診斷 log 與「② 可見但未就緒時不重複 <c>Show()</c>」兩項來自
-        /// okaminico/AutoDuty-1@1ccfe0e2 與 @d8067980(該 repo 是本 repo 的 fork)。
-        /// 我們額外補上 <see cref="NotReadyEscapeFrames"/> 逃生口 —— 理由見該常數的說明。
-        /// </para>
         /// </remarks>
         private static unsafe void Exit()
         {
@@ -184,7 +153,7 @@ namespace AutoDuty.Helpers
 
             // 這條鏈有兩層都可能回 null:AgentModule.Instance() 是手寫取得子
             // (`uiModule == null ? null : uiModule->GetAgentModule()`),GetAgentByInternalId() 則是原生
-            // MemberFunction、代理人尚未建立時同樣回 null。原本整條裸解參考。
+            // MemberFunction、代理人尚未建立時同樣回 null。
             // 兩層都判空後同幀即用;為 null 時本 tick 不動作,下 tick 重試(每幀熱路徑,不寫 log)。
             AgentModule* agentModule = AgentModule.Instance();
             if (agentModule == null)
@@ -207,9 +176,8 @@ namespace AutoDuty.Helpers
             if (!addonFound || !GenericHelpers.IsAddonReady(addonContentsFinderMenu))
             {
                 // 🔴 視窗其實已經找得到、也可見,只是 IsAddonReady 另外兩個條件(LoadedState/IsFullyLoaded)
-                // 還沒過 ⇒ 視窗正在自己的載入/穩定流程中,這時候不要再呼叫 Show()。
-                // 懷疑：對一扇已經可見的窗每一幀重複呼叫 Show() 會打斷它的載入流程，
-                // 造成「視窗一直開著、卻永遠沒 ready」的無限迴圈 —— 這正是這次回報卡住的樣子。
+                // 還沒過 ⇒ 視窗正在自己的載入/穩定流程中,這時候不要再呼叫 Show():
+                // 懷疑對一扇已經可見的窗每一幀重複呼叫 Show() 會打斷它的載入流程,造成「視窗一直開著、卻永遠沒 ready」。
                 // 只有「真的還沒開出來」(找不到，或找到了但 IsVisible=false，多半是上一發「退出」
                 // 已經把它收掉)才需要再喊一次 Show()。
                 bool addonVisible = addonFound && addonContentsFinderMenu->IsVisible;
@@ -239,7 +207,7 @@ namespace AutoDuty.Helpers
                 else if (frame - _notReadySinceFrame >= NotReadyEscapeFrames)
                 {
                     // 🔴 逃生口(見 NotReadyEscapeFrames 的說明):等這麼久還停在「可見但未就緒」,
-                    //    代表社群修正那個「重複 Show() 會打斷載入」的懷疑在這個情境下沒說中 ——
+                    //    代表「重複 Show() 會打斷載入」的懷疑在這個情境下沒說中 ——
                     //    再推一次,不要讓它空轉到 60 秒逾時。重新起算 ⇒ 之後每 NotReadyEscapeFrames 幀重推一次。
                     if (EzThrottler.Throttle("ExitDutyHelper-NotReadyEscape", 10000))
                         Svc.Log.Information($"[ExitDutyHelper] ContentsFinderMenu 可見但未就緒已持續 {frame - _notReadySinceFrame} 幀" +
@@ -279,8 +247,8 @@ namespace AutoDuty.Helpers
                     _exitPressedMenu = 0;
 
                     // 確認框只要「存在」就代表上一發生效了(① 要求 IsAddonReady,這裡刻意只問存不存在,
-                    // 涵蓋「已經建好但還沒就緒」的那幾幀)。這正是原本那一行的判斷,只是搬到隔幾幀之後才問 ——
-                    // 答案不再依賴「它是不是在送出 callback 的同一幀就進得了 addon 清單」。
+                    // 涵蓋「已經建好但還沒就緒」的那幾幀)。隔幾幀之後才問,
+                    // 答案就不依賴「它是不是在送出 callback 的同一幀就進得了 addon 清單」。
                     if (GenericHelpers.TryGetAddonByName("SelectYesno", out AtkUnitBase* _))
                         return;
 

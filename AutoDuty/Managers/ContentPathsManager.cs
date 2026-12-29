@@ -39,11 +39,10 @@ namespace AutoDuty.Managers
         private static bool invalidCleanupQueued;
 
         /// <summary>
-        /// 排定移除解析失敗的 path。
-        /// 舊寫法是在 PathFile getter 的 catch 裡直接 Paths.Remove(this)，而 PathsTab.Draw 當下
+        /// 排定移除解析失敗的 path：先標記，等下一個 tick（不在繪製迴圈裡）再統一移除。
+        /// 在 PathFile getter 的 catch 裡直接 Paths.Remove(this) 的話，PathsTab.Draw 當下
         /// 正在 foreach 同一個 list ⇒ 只要有任何一個 path json 壞掉，路徑分頁就會丟
         /// InvalidOperationException（集合已被修改），整份路徑清單當場畫不出來。
-        /// 改成先標記，等下一個 tick（不在繪製迴圈裡）再統一移除。
         /// </summary>
         internal static void QueueInvalidPathCleanup()
         {
@@ -73,13 +72,9 @@ namespace AutoDuty.Managers
         /// 🔴 台服注意:呼叫端傳進來的 <c>Content.EnglishName</c> 在台服**不是英文**。
         /// 它在 <c>ContentHelper.PopulateDuties()</c> 裡是用
         /// <c>GetExcelSheet&lt;ContentFinderCondition&gt;(Language.English)</c> 取的,但本艦隊的
-        /// Lumina fork 在 <c>ExcelModule.GetRawSheetCore</c> 開頭就把參數覆寫掉
-        /// (<c>language = Language;</c>),語言參數是死參數 ⇒ 台服拿到的仍是繁中表,
-        /// <c>EnglishName</c> 的值等同 <c>Name</c>。台服客戶端本身也沒有英文 sqpack 可讀,
+        /// Lumina fork 把語言參數作廢了 ⇒ 台服拿到的仍是繁中表,<c>EnglishName</c> 的值等同 <c>Name</c>。
         /// 「英文檔名」在台服無法達成,因此這裡刻意保留當地語言的副本名稱,
         /// 只把命名慣例(前綴)與檔名合法性做穩。
-        /// 已離線核對台服 ContentFinderCondition 中 353 筆可建路徑的副本名稱:
-        /// 沒有任何 Windows 保留字元、也沒有結尾的句點或空白。
         /// </remarks>
         internal static string BuildDefaultPathFilePath(uint territoryType, string? dutyName)
         {
@@ -92,7 +87,7 @@ namespace AutoDuty.Managers
         }
 
         /// <summary>
-        /// 把副本名稱清成合法檔名。原本只做 <c>.Replace(":", "")</c>,其餘 Windows 保留字元
+        /// 把副本名稱清成合法檔名。Windows 保留字元
         /// (? * " &lt; &gt; | / \)會讓存檔時的 <c>File.WriteAllText</c> 直接擲例外,
         /// 而 BuildTab 的存檔按鈕把例外吞掉只寫 log ⇒ 對使用者表現成「按了存檔沒反應」。
         /// </summary>
@@ -115,6 +110,31 @@ namespace AutoDuty.Managers
             return builder.ToString().TrimEnd('.', ' ');
         }
 
+        internal enum PathSelectReason
+        {
+            NoPaths,
+            /// <summary>讀不到職業,退回第一條。</summary>
+            NoJob,
+            OnlyPath,
+            /// <summary>主視窗存過「這個職業用這條」。</summary>
+            SavedSelection,
+            /// <summary>職業在 W2W 清單、預設路線沒有 W2W 步驟,退回檔名帶 W2W 標記的那條。</summary>
+            W2WFallback,
+            /// <summary>有多條、沒有存檔選擇也沒退回 W2W,用第一條。</summary>
+            Default,
+        }
+
+        internal static string Describe(this PathSelectReason reason) => reason switch
+        {
+            PathSelectReason.NoPaths        => "沒有可用路線",
+            PathSelectReason.NoJob          => "讀不到職業，用第一條",
+            PathSelectReason.OnlyPath       => "只有這一條",
+            PathSelectReason.SavedSelection => "主視窗存過的職業選擇",
+            PathSelectReason.W2WFallback    => "W2W 退回（職業在 W2W 清單、預設路線沒有 W2W 步驟）",
+            PathSelectReason.Default        => "預設（第一條）",
+            _                               => reason.ToString(),
+        };
+
         internal class ContentPathContainer
         {
             public ContentPathContainer(Content content)
@@ -136,16 +156,21 @@ namespace AutoDuty.Managers
 
             public Match ColoredNameRegex { get; private set; }
 
-            public DutyPath? SelectPath(out int pathIndex, Job? job = null)
+            private readonly HashSet<string> loggedMissingSelections = [];
+
+            public DutyPath? SelectPath(out int pathIndex, Job? job = null) => this.SelectPath(out pathIndex, out _, job);
+
+            public DutyPath? SelectPath(out int pathIndex, out PathSelectReason reason, Job? job = null)
             {
                 // Paths 可能是空的:RemoveInvalidPaths() 會把解析失敗的 path 從容器裡拿掉,
                 // 但**不會**把因此空掉的容器從 DictionaryPaths 移除 ⇒ 某個副本的路徑檔全部
-                // 壞掉時,舊寫法的 this.Paths[0] 會擲 ArgumentOutOfRangeException。
+                // 壞掉時不能直接取 this.Paths[0](會擲 ArgumentOutOfRangeException)。
                 // 回傳型別本來就是 DutyPath?,這裡把「沒有可選路徑」表達成 null + pathIndex = -1
                 // (-1 就是呼叫端既有的「沒有路徑」值,見 AutoDuty.cs 的 RunContext 與 MainTab)。
                 if (this.Paths.Count == 0)
                 {
                     pathIndex = -1;
+                    reason    = PathSelectReason.NoPaths;
                     return null;
                 }
 
@@ -159,6 +184,7 @@ namespace AutoDuty.Managers
                 if (job == null)
                 {
                     pathIndex = 0;
+                    reason    = PathSelectReason.NoJob;
                     return defaultPath;
                 }
 
@@ -172,17 +198,23 @@ namespace AutoDuty.Managers
                             {
                                 int pInx = this.Paths.IndexOf(dp => dp.FileName.Equals(pathName));
 
-                                if (pInx < this.Paths.Count)
+                                if (pInx >= 0 && pInx < this.Paths.Count)
                                 {
                                     pathIndex = pInx;
+                                    reason    = PathSelectReason.SavedSelection;
                                     return this.Paths[pathIndex];
                                 }
+
+                                // 存的選擇指向已刪除／改名的路線檔:略過它,照沒有選擇時的規則挑。
+                                if (this.loggedMissingSelections.Add(pathName ?? string.Empty))
+                                    Svc.Log.Information($"AutoDuty: saved path selection '{pathName}' for territory {this.Content.TerritoryType} no longer exists; falling back to the default path.");
                             }
                         }
                     }
 
                     //temporary while w2w gets integrated
-                    if (!defaultPath.W2WFound && Plugin.Configuration.W2WJobs.HasJob(job.Value))
+                    // 先判職業再讀 W2WFound:後者會載入整個預設路徑檔,不在 W2W 職業清單就不必付這個成本。
+                    if (Plugin.Configuration.W2WJobs.HasJob(job.Value) && !defaultPath.W2WFound)
                     {
                         for (int index = 0; index < this.Paths.Count; index++)
                         {
@@ -190,6 +222,7 @@ namespace AutoDuty.Managers
                             if (curPath.Contains(PathIdentifiers.W2W))
                             {
                                 pathIndex = index;
+                                reason    = PathSelectReason.W2WFallback;
                                 return this.Paths[index];
                             }
                         }
@@ -197,6 +230,7 @@ namespace AutoDuty.Managers
                 }
 
                 pathIndex = 0;
+                reason    = this.Paths.Count > 1 ? PathSelectReason.Default : PathSelectReason.OnlyPath;
                 return defaultPath;
             }
 
@@ -254,13 +288,12 @@ namespace AutoDuty.Managers
             private static readonly ConcurrentDictionary<string, byte> UnconventionalFileNamesLogged = new(StringComparer.OrdinalIgnoreCase);
 
             /// <summary>
-            /// 舊寫法是先 <c>uint.Parse(pathMatch.Groups[2].Value)</c>、之後才看 <c>pathMatch.Success</c>,
-            /// 而比對失敗時 <c>Groups[2].Value</c> 是空字串 ⇒ FormatException 直接從 DutyPath 的建構式擲出來,
-            /// 把整輪 <c>FileHelper.Update()</c> 打斷 —— 壞掉的不是那一個檔,是整份路徑清單。
-            /// 這條路徑真的走得到:載入端 <c>FileHelper.TryGetTerritoryType</c> 只要求「(數字)」開頭、位數不限,
+            /// 先判 <c>pathMatch.Success</c> 才 <c>uint.Parse(pathMatch.Groups[2].Value)</c>:比對失敗時 <c>Groups[2].Value</c> 是空字串,
+            /// FormatException 會從 DutyPath 的建構式擲出來,把整輪 <c>FileHelper.Update()</c> 打斷 —— 壞掉的不是那一個檔,是整份路徑清單。
+            /// 這條路徑真的走得到:載入端 <c>FileHelper.TryGetTerritoryType</c> 只要求「(數字)」開頭,
             /// 使用者自己改出來的檔名可以通過載入端的閘門,卻在這裡比對失敗。
-            /// 現在改成先判 Success:不合慣例的檔名退回顯示原始檔名,領土 ID 用容器的
-            /// (那就是載入端從同一個檔名解出來、用來分桶的值,不會是錯的),並寫一行 Information。
+            /// 不合慣例的檔名退回顯示原始檔名,領土 ID 用容器的
+            /// (那就是載入端從同一個檔名解出來、用來分桶的值),並寫一行 Information。
             /// </summary>
             public void UpdateColoredNames()
             {
@@ -307,7 +340,7 @@ namespace AutoDuty.Managers
                         try
                         {
                             RevivalFound = false;
-                            W2WFound     = false;
+                            w2wFound     = false;
 
                             string json;
 
@@ -315,10 +348,14 @@ namespace AutoDuty.Managers
                                 json = streamReader.ReadToEnd();
 
 
-                            pathFile = JsonSerializer.Deserialize<PathFile>(json, BuildTab.jsonSerializerOptions);
+                            PathFile loaded = PathFile.Parse(json);
+                            LearnedWaitStore.ApplyShared(FileName, loaded.Actions);
 
-                            RevivalFound = PathFile.Actions.Any(x => x.Tag.HasFlag(ActionTag.Revival));
-                            W2WFound     = PathFile.Actions.Any(x => x.Tag.HasFlag(ActionTag.W2W));
+                            RevivalFound = loaded.Actions.Any(x => x.Tag.HasFlag(ActionTag.Revival));
+                            w2wFound     = loaded.Actions.Any(x => x.Tag.HasFlag(ActionTag.W2W));
+
+                            // 全部讀完才發布:中途擲例外時欄位維持 null,讀的人拿到的是下面的空路徑。
+                            pathFile = loaded;
                             
                             /*
                             if (this.pathFile.Meta.LastUpdatedVersion < 189)
@@ -341,15 +378,11 @@ namespace AutoDuty.Managers
                         }
                     }
 
-                    // 解析失敗時 pathFile 仍然是 null —— 舊寫法的 `pathFile!` 只是用驚嘆號把
-                    // 「這裡不會是 null」宣告掉,實際回傳的就是 null,於是
-                    // Actions => PathFile.Actions 以及呼叫端的 PathFile.Meta 全部直接 NRE。
-                    // 改成退回一個空的 PathFile(Actions 是空清單、Meta 有預設值):
-                    // 讀的人拿到「這個路徑沒有動作」而不是崩潰,而這個 DutyPath 已在上面被
+                    // 解析失敗時 pathFile 是 null:退回一個空的 PathFile(Actions 是空清單、Meta 有預設值),
+                    // 讀的人拿到「這個路徑沒有動作」而不是 NRE,而這個 DutyPath 已在上面被
                     // MarkInvalid() 標記,下一個 tick 就會被 RemoveInvalidPaths 移除。
                     // 🔴 刻意每次都 new 一個,不共用靜態實例:BuildTab 的存檔流程會拿到這個物件
-                    //    並就地寫入 Actions(pathFile.Actions = [.. Plugin.Actions]),
-                    //    共用實例會被寫髒並汙染其他路徑。
+                    //    並就地寫入 Actions(pathFile.Actions = [.. Plugin.Actions]),共用實例會被寫髒並汙染其他路徑。
                     return pathFile ?? new Classes.PathFile();
                 }
             }
@@ -367,7 +400,7 @@ namespace AutoDuty.Managers
 
             /// <summary>
             /// 在背景預讀 Meta。只留下中繼資料，Actions 讀完就丟，
-            /// 避免為了顯示版本號而把全部 271 個 path 常駐在記憶體裡。
+            /// 避免為了顯示版本號而把全部 path 常駐在記憶體裡。
             /// </summary>
             public void PreloadMeta()
             {
@@ -381,7 +414,7 @@ namespace AutoDuty.Managers
                     using (StreamReader streamReader = new(FilePath, Encoding.UTF8))
                         json = streamReader.ReadToEnd();
 
-                    this.metaCache = JsonSerializer.Deserialize<PathFile>(json, BuildTab.jsonSerializerOptions)?.Meta;
+                    this.metaCache = PathFile.Parse(json).Meta;
                 }
                 catch (Exception ex)
                 {
@@ -398,7 +431,17 @@ namespace AutoDuty.Managers
 
             public List<PathAction> Actions      => PathFile.Actions;
             public bool             RevivalFound { get; private set; }
-            public bool             W2WFound { get; private set; }
+            private bool w2wFound;
+
+            /// <summary>路徑裡有沒有標 W2W 的步驟。讀它會觸發 <see cref="PathFile"/> 的延遲載入:旗標只在載入時算出,沒載入就判恆為 false。</summary>
+            public bool W2WFound
+            {
+                get
+                {
+                    _ = this.PathFile;
+                    return this.w2wFound;
+                }
+            }
         }
     }
 
@@ -406,10 +449,9 @@ namespace AutoDuty.Managers
     {
         /// <summary>
         /// 容器可能是空的(RemoveInvalidPaths 把解析失敗的 path 拿掉之後,空掉的容器不會從
-        /// DictionaryPaths 移除),舊寫法的 Paths[0] 會擲 ArgumentOutOfRangeException。
+        /// DictionaryPaths 移除),所以先判 Count,不直接取 Paths[0]。
         /// 🔴 唯一的呼叫點 PathsTab.Draw() 在該檔既有 try/catch 的**範圍之外**,例外會一路
-        ///    逃到 Dalamud 的 Window.Draw() —— 10 秒內兩次就會被自動重試永久關掉,
-        ///    使用者看到的是「路徑分頁整個消失」。
+        ///    逃到 Dalamud 的 Window.Draw(),整個主視窗被換成錯誤畫面。
         /// 空容器沒有「第一個路徑」,回 false 是正確答案。
         /// </summary>
         public static bool IsFirstPath(this ContentPathsManager.ContentPathContainer container, ContentPathsManager.DutyPath dp) =>

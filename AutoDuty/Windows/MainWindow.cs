@@ -9,14 +9,12 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using ECommons;
 using ECommons.DalamudServices;
-using ECommons.EzSharedDataManager;
-using ECommons.Funding;
 using ECommons.ImGuiMethods;
 using ECommons.LanguageHelpers;
 using ECommons.Schedulers;
-using ECommons.Throttlers;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using Dalamud.Bindings.ImGui;
+using TcUiKit;
 
 namespace AutoDuty.Windows;
 
@@ -40,7 +38,6 @@ public class MainWindow : Window, IDisposable
         };
         
         TitleBarButtons.Add(new() { Icon = FontAwesomeIcon.Cog, IconOffset = new(1, 1), Click = _ => OpenTab("Config") });
-        TitleBarButtons.Add(new() { ShowTooltip = () => ImGui.SetTooltip("Support Herculezz on Ko-fi".Loc()), Icon = FontAwesomeIcon.Heart, IconOffset = new(1, 1), Click = _ => GenericHelpers.ShellStart("https://ko-fi.com/Herculezz") });
     }
 
     internal static void SetCurrentTabName(string tabName)
@@ -122,11 +119,7 @@ public class MainWindow : Window, IDisposable
             if (Plugin.Stage == Stage.Paused)
             {
                 if (ImGui.Button("Resume".Loc()))
-                {
-                    Plugin.TaskManager.SetStepMode(false);
-                    Plugin.Stage = Plugin.PreviousStage;
-                    Plugin.States &= ~PluginState.Paused;
-                }
+                    Plugin.Resume();
             }
             else
             {
@@ -143,7 +136,7 @@ public class MainWindow : Window, IDisposable
 
     /// <summary>
     /// 「跳過目前步驟」按鈕:中止正在執行的那一步、直接進下一步。
-    /// 正在跑的是 Wait 步驟時,順便把已經等掉的時間寫回路徑檔,下次不用再等那麼久。
+    /// 單獨跳過正在跑的 Wait 步驟時,順便把已經等掉的時間記成這一步的等待(連續跳步不記;路線檔本身不改),下次不用再等那麼久。
     /// </summary>
     /// <remarks>
     /// 主視窗與疊加層共用 <see cref="StopResumePause"/>,所以兩邊都會有這個按鈕。
@@ -163,6 +156,9 @@ public class MainWindow : Window, IDisposable
         if (!ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             return;
 
+        // Overlay 與主分頁經 StopResumePause 在外層停用區段裡呼叫本方法,那時 Style.Alpha 已被乘上 DisabledAlpha。
+        using var fullAlpha = ImRaii.PushStyle(ImGuiStyleVar.Alpha, 1f);
+
         if (!canSkip)
         {
             ImGui.SetTooltip("There is no path step running right now".Loc());
@@ -174,13 +170,32 @@ public class MainWindow : Window, IDisposable
         // 「這一步在等多久、已經等了多久」是起疑才會查的資訊 ⇒ 放 tooltip,不占列上版面。
         if (Plugin.TryGetCurrentWaitProgress(out int configuredMs, out int elapsedMs))
             tooltip += "\n" + "This step is waiting; skipping now will change its wait to the ?? seconds already elapsed (was ?? seconds)".Loc(
-                           (elapsedMs / 1000f).ToString("0.0"), (configuredMs / 1000f).ToString("0.0"));
+                           (elapsedMs / 1000f).ToString("0.0"), (configuredMs / 1000f).ToString("0.0"))
+                       + "\n" + "Not changed if you skip another step within 5 seconds before or after (fast-forwarding)".Loc();
 
         ImGui.SetTooltip(tooltip);
     }
 
     internal static void GotoAndActions()
     {
+        // 設定層面停用（功能沒開、也沒用覆寫按鈕）＝恆按不下去 ⇒ 不畫，併成列尾一行計數；
+        // 該格此刻要畫 Stop 的照舊畫出。暫時停用（別的動作在跑）照舊畫成灰色。
+        var cfg = Plugin.Configuration;
+        bool turninOff = !cfg.AutoGCTurnin && !cfg.OverrideOverlayButtons || !cfg.TurninButton;
+        bool desynthOff = !cfg.AutoDesynth && !cfg.OverrideOverlayButtons || !cfg.DesynthButton;
+        bool extractOff = !cfg.AutoExtract && !cfg.OverrideOverlayButtons || !cfg.ExtractButton;
+        bool repairOff = !cfg.AutoRepair && !cfg.OverrideOverlayButtons || !cfg.RepairButton;
+        bool equipOff = !cfg.AutoEquipRecommendedGear && !cfg.OverrideOverlayButtons || !cfg.EquipButton;
+        bool cofferOff = cfg is { AutoOpenCoffers: false, OverrideOverlayButtons: false } || !cfg.CofferButton;
+        bool ttOff = !cfg.TripleTriadEnabled && (!cfg.OverrideOverlayButtons || !cfg.TTButton);
+        bool turninHidden = turninOff && GCTurninHelper.State != ActionState.Running;
+        bool desynthHidden = desynthOff && DesynthHelper.State != ActionState.Running;
+        bool extractHidden = extractOff && ExtractHelper.State != ActionState.Running;
+        bool repairHidden = repairOff && RepairHelper.State != ActionState.Running;
+        bool equipHidden = equipOff && AutoEquipHelper.State != ActionState.Running;
+        bool cofferHidden = cofferOff && CofferHelper.State != ActionState.Running;
+        bool ttHidden = ttOff && !(GotoHelper.State == ActionState.Running && TripleTriadCardUseHelper.State != ActionState.Running && TripleTriadCardSellHelper.State != ActionState.Running);
+
         if(Plugin.States.HasFlag(PluginState.Other))
         {
             if(ImGui.Button("Stop".Loc()))
@@ -253,8 +268,10 @@ public class MainWindow : Window, IDisposable
 
 
 
+            if (!turninHidden)
+            {
             ImGui.SameLine(0, 5);
-            using (ImRaii.Disabled(!Plugin.Configuration.AutoGCTurnin && !Plugin.Configuration.OverrideOverlayButtons || !Plugin.Configuration.TurninButton))
+            using (ImRaii.Disabled(turninOff))
             {
                 using (ImRaii.Disabled(Plugin.States.HasFlag(PluginState.Other) && GCTurninHelper.State != ActionState.Running))
                 {
@@ -279,8 +296,11 @@ public class MainWindow : Window, IDisposable
                     }
                 }
             }
+            }
+            if (!desynthHidden)
+            {
             ImGui.SameLine(0, 5);
-            using (ImRaii.Disabled(!Plugin.Configuration.AutoDesynth && !Plugin.Configuration.OverrideOverlayButtons || !Plugin.Configuration.DesynthButton))
+            using (ImRaii.Disabled(desynthOff))
             {
                 using (ImRaii.Disabled(Plugin.States.HasFlag(PluginState.Other) && DesynthHelper.State != ActionState.Running))
                 {
@@ -297,8 +317,11 @@ public class MainWindow : Window, IDisposable
                     }
                 }
             }
+            }
+            if (!extractHidden)
+            {
             ImGui.SameLine(0, 5);
-            using (ImRaii.Disabled(!Plugin.Configuration.AutoExtract && !Plugin.Configuration.OverrideOverlayButtons || !Plugin.Configuration.ExtractButton))
+            using (ImRaii.Disabled(extractOff))
             {
                 using (ImRaii.Disabled(Plugin.States.HasFlag(PluginState.Other) && ExtractHelper.State != ActionState.Running))
                 {
@@ -323,9 +346,12 @@ public class MainWindow : Window, IDisposable
                     }
                 }
             }
+            }
             
+            if (!repairHidden)
+            {
             ImGui.SameLine(0, 5);
-            using (ImRaii.Disabled(!Plugin.Configuration.AutoRepair && !Plugin.Configuration.OverrideOverlayButtons || !Plugin.Configuration.RepairButton))
+            using (ImRaii.Disabled(repairOff))
             {
                 using (ImRaii.Disabled(Plugin.States.HasFlag(PluginState.Other) && RepairHelper.State != ActionState.Running))
                 {
@@ -350,8 +376,11 @@ public class MainWindow : Window, IDisposable
                     }
                 }
             }
+            }
+            if (!equipHidden)
+            {
             ImGui.SameLine(0, 5);
-            using (ImRaii.Disabled(!Plugin.Configuration.AutoEquipRecommendedGear && !Plugin.Configuration.OverrideOverlayButtons || !Plugin.Configuration.EquipButton))
+            using (ImRaii.Disabled(equipOff))
             {
                 using (ImRaii.Disabled(Plugin.States.HasFlag(PluginState.Other) && AutoEquipHelper.State != ActionState.Running))
                 {
@@ -376,9 +405,12 @@ public class MainWindow : Window, IDisposable
                     }
                 }
             }
+            }
 
+            if (!cofferHidden)
+            {
             ImGui.SameLine(0, 5);
-            using (ImRaii.Disabled(Plugin.Configuration is { AutoOpenCoffers: false, OverrideOverlayButtons: false } || !Plugin.Configuration.CofferButton))
+            using (ImRaii.Disabled(cofferOff))
             {
                 using (ImRaii.Disabled(Plugin.States.HasFlag(PluginState.Other) && CofferHelper.State != ActionState.Running))
                 {
@@ -395,9 +427,12 @@ public class MainWindow : Window, IDisposable
                     }
                 }
             }
-            ImGui.SameLine(0, 5);
+            }
 
-            using (ImRaii.Disabled(!Plugin.Configuration.TripleTriadEnabled && (!Plugin.Configuration.OverrideOverlayButtons || !Plugin.Configuration.TTButton)))
+            if (!ttHidden)
+            {
+            ImGui.SameLine(0, 5);
+            using (ImRaii.Disabled(ttOff))
             {
                 using (ImRaii.Disabled(Plugin.States.HasFlag(PluginState.Other)))
                 {
@@ -413,6 +448,7 @@ public class MainWindow : Window, IDisposable
                     }
                 }
             }
+            }
 
             if (ImGui.BeginPopup("TTPopup"))
             {
@@ -423,6 +459,45 @@ public class MainWindow : Window, IDisposable
                 ImGui.EndPopup();
             }
         }
+
+        int hiddenCount = (turninHidden ? 1 : 0) + (desynthHidden ? 1 : 0) + (extractHidden ? 1 : 0) + (repairHidden ? 1 : 0)
+                          + (equipHidden ? 1 : 0) + (cofferHidden ? 1 : 0) + (ttHidden ? 1 : 0);
+        if (hiddenCount > 0)
+        {
+            ImGui.SameLine(0, 5);
+            if (TcUi.Status(TcTone.Unknown, HiddenActionsText(hiddenCount)))
+            {
+                var names = new List<string>(7);
+                if (turninHidden) names.Add("TurnIn".Loc());
+                if (desynthHidden) names.Add("Desynth".Loc());
+                if (extractHidden) names.Add("Extract".Loc());
+                if (repairHidden) names.Add("Repair".Loc());
+                if (equipHidden) names.Add("Equip".Loc());
+                if (cofferHidden) names.Add("Coffers".Loc());
+                if (ttHidden) names.Add("Triple Triad".Loc());
+                TcUi.Tooltip("Not enabled: ??".Loc(string.Join(", ".Loc(), names))
+                             + "\n" + "To show them, turn on the matching auto feature in Config under ?? or ??; or in ?? tick ??, then tick ?? and pick the buttons to show".Loc(
+                                 "Pre-Loop Initialization Settings".Loc(), "Between Loop Settings".Loc(), "Window & Overlay Settings".Loc(),
+                                 "Show Overlay".Loc(), "Override Overlay Buttons".Loc()));
+            }
+        }
+    }
+
+    private static int hiddenActionsCount = -1;
+    private static string? hiddenActionsTemplate;
+    private static string hiddenActionsText = "";
+
+    // 只在數量或語言（譯文模板換了）改變時才重組，避免每幀配置字串。
+    private static string HiddenActionsText(int count)
+    {
+        var template = "(?? quick actions not enabled)".Loc();
+        if (count != hiddenActionsCount || !ReferenceEquals(template, hiddenActionsTemplate))
+        {
+            hiddenActionsCount = count;
+            hiddenActionsTemplate = template;
+            hiddenActionsText = "(?? quick actions not enabled)".Loc(count);
+        }
+        return hiddenActionsText;
     }
 
     /// <summary>
@@ -456,14 +531,21 @@ public class MainWindow : Window, IDisposable
 
     internal static void ToolTip(string text)
     {
-        if (ImGui.IsItemHovered())
+        // 停用中的項目預設不算 hover,而工具列按鈕灰掉時說明正是使用者要看的;手形游標仍只給按得下去的。
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
-            ImGui.BeginTooltip();
-            ImGui.PushTextWrapPos(ImGui.GetFontSize() * 35f);
-            ImGuiEx.Text(text);
-            ImGui.PopTextWrapPos();
-            ImGui.EndTooltip();
-            ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+            bool clickable = ImGui.IsItemHovered();
+            // 灰掉的按鈕都在停用區段裡呼叫本方法,區段把 Style.Alpha 乘上 DisabledAlpha,不推回 1 說明框會跟著變淡。
+            using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 1f, !clickable))
+            {
+                ImGui.BeginTooltip();
+                ImGui.PushTextWrapPos(ImGui.GetFontSize() * 35f);
+                ImGuiEx.Text(text);
+                ImGui.PopTextWrapPos();
+                ImGui.EndTooltip();
+            }
+            if (clickable)
+                ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
         }
     }
 
@@ -498,36 +580,7 @@ public class MainWindow : Window, IDisposable
         }
     }
 
-    private static void KofiLink()
-    {
-        OpenTab(CurrentTabName);
-        if (EzThrottler.Throttle("KofiLink", 15000))
-        {
-            _ = new TickScheduler(delegate
-            {
-                GenericHelpers.ShellStart("https://ko-fi.com/Herculezz");
-            }, 500);
-        }
-    }
-
-    //ECommons
-    static uint ColorNormal
-    {
-        get
-        {
-            var vector1 = ImGuiEx.Vector4FromRGB(0x022594);
-            var vector2 = ImGuiEx.Vector4FromRGB(0x940238);
-
-            var gen = GradientColor.Get(vector1, vector2).ToUint();
-            var data = EzSharedData.GetOrCreate<uint[]>("ECommonsPatreonBannerRandomColor", [gen]);
-            if (!GradientColor.IsColorInRange(data[0].ToVector4(), vector1, vector2))
-            {
-                data[0] = gen;
-            }
-            return data[0];
-        }
-    }
-    public static void EzTabBar(string id, string? KoFiTransparent, string openTabName, ImGuiTabBarFlags flags, params (string name, Action function, Vector4? color, bool child)[] tabs)
+    public static void EzTabBar(string id, string openTabName, ImGuiTabBarFlags flags, params (string name, Action function, Vector4? color, bool child)[] tabs)
     {
         ImGui.BeginTabBar(id, flags);
         foreach (var x in tabs)
@@ -558,12 +611,11 @@ public class MainWindow : Window, IDisposable
                 }
             }
         }
-        if (KoFiTransparent != null) PatreonBanner.RightTransparentTab();
         ImGui.EndTabBar();
     }
 
     private static readonly List<(string, Action, Vector4?, bool)> tabList =
-    [("Main", MainTab.Draw, null, false), ("Build", BuildTab.Draw, null, false), ("Paths", PathsTab.Draw, null, false), ("Config", ConfigTab.Draw, null, false), ("排程器", PlannerTab.Draw, null, false), ("Info", InfoTab.Draw, null, false), ("Logs", LogTab.Draw, null, false),("Support AutoDuty", KofiLink, ImGui.ColorConvertU32ToFloat4(ColorNormal), false)
+    [("Main", MainTab.Draw, null, false), ("Build", BuildTab.Draw, null, false), ("Paths", PathsTab.Draw, null, false), ("Config", ConfigTab.Draw, null, false), ("排程器", PlannerTab.Draw, null, false), ("Info", InfoTab.Draw, null, false), ("Logs", LogTab.Draw, null, false)
     ];
 
     public override void Draw()
@@ -582,6 +634,6 @@ public class MainWindow : Window, IDisposable
         // 逾時計數畫在分頁列上面 —— 不管使用者在哪個分頁都掃得到,而且沒逾時就完全不畫。
         DrawTaskTimeoutStatus();
 
-        EzTabBar("MainTab", null, openTabName, ImGuiTabBarFlags.None, tabList.ToArray());
+        EzTabBar("MainTab", openTabName, ImGuiTabBarFlags.None, tabList.ToArray());
     }
 }

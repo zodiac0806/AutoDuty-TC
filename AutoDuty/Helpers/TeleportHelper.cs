@@ -38,9 +38,7 @@ namespace AutoDuty.Helpers
             }
         }
 
-        // AgentHUD.Instance() 是產生器產出的取得子
-        // (`agentModule == null ? null : (AgentHUD*)agentModule->GetAgentByInternalId(AgentId.Hud)`),
-        // UIModule/代理人尚未建立時會回 null,底下三個地圖標記屬性原本都無條件解參考。
+        // AgentHUD.Instance() 是產生器產出的取得子,UIModule/代理人尚未建立時會回 null。
         // 取不到就回 default:消費端的 *WardCenterVector3 本來就拿 Vector3.Zero 當「沒有這個標記」,
         // 與 FirstOrDefault 找不到時的結果完全一致,不需要再多一條處理路徑。
         private static MapMarkerData FindHousingMapMarker(uint[] iconIds)
@@ -119,15 +117,14 @@ namespace AutoDuty.Helpers
                 if ((addon = ObjectHelper.InteractWithObjectUntilAddon(gameObject, "SelectString")) == null)
                     return false;
 
-                // 改走 AddonHelper 才吃得到 AddonPressGuard(原本是裸 Callback.Fire)。
+                // 走 AddonHelper 才吃得到 AddonPressGuard。
                 AddonHelper.FireCallBack(addon, true, 0);
 
-                // 🔴 這裡一定要收手:上面那一發是對 **SelectString** 送的,它會關掉選單並開出
-                //    TelepotTown;下面那一發 (true, 11, …) 是要給 TelepotTown 的,原本卻會在
-                //    同一次呼叫裡對著<b>正在關閉的 SelectString</b> 送出去(EzThrottler 第一次必定放行,
-                //    擋不住),而且 GetAethernetCallback 此時取不到 TelepotTown、只會回 0。
+                // 🔴 這裡一定要收手:上面那一發是對 **SelectString** 送的,它會關掉選單並開出 TelepotTown;
+                //    (true, 11, …) 是要給 TelepotTown 的,同一次呼叫裡接著送就是對著<b>正在關閉的 SelectString</b> 送出去
+                //    (EzThrottler 第一次必定放行,擋不住),而且 GetAethernetCallback 此時取不到 TelepotTown、只會回 0。
                 //    下一次進來時上面的 TelepotTown 分支就會接手。
-                //    ⚠️ 兩個呼叫端(GotoHelper)本來就忽略回傳值、每個 tick 重跑,語意不變。
+                //    ⚠️ 呼叫端(GotoHelper)忽略回傳值、每個 tick 重跑。
                 return false;
             }
 
@@ -151,7 +148,7 @@ namespace AutoDuty.Helpers
 
         /// <param name="textUnreadable">
         /// 任何一筆目的地名稱含 U+FFFD ⇒ <see langword="true"/>:窗記憶體正在變動,呼叫端這一輪不要送 callback。
-        /// 找不到時照舊回 0(這一點沒改)。
+        /// 找不到時回 0。
         /// </param>
         internal static uint GetAethernetCallback(string aethernetName, out bool textUnreadable)
         {

@@ -54,6 +54,23 @@
 - 所有「Point repo.json at twfixN release」「Auto-sync upstream + republish」類的 commit — 我自己發布流程留下的紀錄
 - `.github/workflows/build-check.yml` 補上 `pull_request` 觸發、以及觸發分支加上 `tw-fix`/`customize` — 這兩個例外,是通用的 CI 改善(PR 合併前也該跑建置檢查;只列上游鏡像分支的話這份檢查在個人 fork 上永遠不會跑),不算個人化,但因為改的是 workflow 檔案,列在這裡提醒一下
 
+## 2026-12-29 併入 org tc-7.30
+
+`merge/org-tc-7.30` 把 `ffxiv-tc-port/AutoDuty` 的 `tc-7.30`(`cf89faf2`)併進來。org 的歷史被壓成單一 commit,沒有共同祖先,合併起點要自己指定 `d22ddb29`。org 把程式碼拆到新檔案,自訂修改現在的位置:
+
+- 強制只用 BossMod AutoRotation:`AutoDuty/AutoDuty.ExternalSettings.cs` 的 `SetRotationPluginSettings`、`Windows/Config.cs`、`Windows/ConfigTab.cs`
+- 走位方向同時送兩個 preset:`IPC/BossMod_IPCSubscriber.cs` 的 `SetPositional`、`Resources/AutoDuty.json`
+- Wrath 本來就關著時不拿租約:`IPC/Wrath_IPCSubscriber.cs` 的 `SetAutoMode`
+- 預設選版本最高的路徑檔:`Managers/ContentPathsManager.cs`
+- 7 處清空 `Plugin.Action`:`Managers/ActionsManager.cs`
+
+刻意不跟 org 的兩處:
+
+- `Updater/GitHubHelper.cs` 不用 `CreateGitHubHttpClient()`:只有 org 自家的 Dalamud 有這個 API,一般台服 Dalamud 會壞掉。
+- CI 仍用 `dalamud-pin-v13.0.0.16` 編譯,一般台服 Dalamud 與 org 版都能執行。
+
+四個子模組指向各自 fork 的 `tc-7.30` 分支。
+
 ## 為什麼有這份文件
 
 `tw-fix` 是我實際遊玩用的完整分支,個人化設定跟通用修正混在一起。如果你是從這裡比對抓修正,麻煩先看這份清單,只挑「還沒進上游」那些,不要整個分支直接套用。

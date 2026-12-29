@@ -84,8 +84,10 @@ jobs:
         shell: pwsh
         run: |
           $current = (Get-Content -Raw repo.json | ConvertFrom-Json)[0].AssemblyVersion
-          $currentBuild = [int]($current -split '\.')[3]
-          $ver = "7.15.1." + ($currentBuild + 1)
+          # 前三段沿用 repo.json 現值,只把最後一段加一。寫死前綴(原本是 7.15.1)會發出
+          # 比現行版本還小的版號,Dalamud 不會更新、repo.json 還會倒退。
+          $parts = $current -split '\.'
+          $ver = "$($parts[0]).$($parts[1]).$($parts[2]).$([int]$parts[3] + 1)"
           dotnet build --configuration Release AutoDuty/AutoDuty.csproj -p:DalamudLibPath="$env:AppData\FFXIVSimpleLauncher\Dalamud\Injector\" -p:Version=$ver -p:AssemblyVersion=$ver -p:FileVersion=$ver
           if ($LASTEXITCODE -ne 0) {
             "status=failed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append

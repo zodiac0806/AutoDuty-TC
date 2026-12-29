@@ -9,6 +9,7 @@ using ECommons.Automation;
 using ECommons.Automation.LegacyTaskManager;
 using ECommons.DalamudServices;
 using ECommons.GameFunctions;
+using ECommons.LanguageHelpers;
 using ECommons.Throttlers;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Component.GUI;
@@ -89,9 +90,6 @@ namespace AutoDuty.Managers
         /// </summary>
         private static System.Reflection.MethodInfo? ResolveActionIgnoreCase(Type thisType, string name)
         {
-            if (name.IsNullOrEmpty())
-                return null;
-
             System.Reflection.MethodInfo? candidate = thisType
                                                       .GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly)
                                                       .FirstOrDefault(m => m.Name.Equals(name, StringComparison.OrdinalIgnoreCase) &&
@@ -217,11 +215,10 @@ namespace AutoDuty.Managers
 
         /// <summary>
         /// 路徑檔的 ModifyIndex 步驟。引數開頭是 <c>+</c> 或 <c>-</c> 時是<b>相對</b>位移,
-        /// 否則才是絕對索引(0 起算)。這是上游語意。
-        /// 🔴 本 fork 先前一律當成絕對索引 —— 而 <c>int.TryParse("-1")</c> / <c>TryParse("+3")</c>
-        ///    都會成功,所以失敗形式是<b>靜默跳到錯的步驟</b>而不是例外。`-1` 更會把 Indexer 設成 -1,
+        /// 否則才是絕對索引(0 起算)。這是上游語意,路徑檔裡的用法全部是相對語意。
+        /// 🔴 一律當成絕對索引的失敗形式是<b>靜默跳到錯的步驟</b>而不是例外(<c>int.TryParse("-1")</c> / <c>TryParse("+3")</c>
+        ///    都會成功);`-1` 更會把 Indexer 設成 -1,
         ///    使 <c>StageReadingPath()</c> 開頭的 <c>Indexer == -1</c> 前置檢查每幀直接 return ⇒ 整條路徑停住。
-        ///    2026-08-13 稽核:326 個路徑檔的 80 個 ModifyIndex 用法<b>全部</b>是相對語意。
         /// </summary>
         public void ModifyIndex(PathAction action)
         {
@@ -244,29 +241,69 @@ namespace AutoDuty.Managers
                 Plugin.Indexer += index;
             else
                 Plugin.Indexer = index;
-            // 使用者跑 LogLevel 1(盲區只有 Verbose),診斷一律 Information。ModifyIndex 步驟很少,不會洗版。
+            // 要使用者回報的診斷。ModifyIndex 步驟很少,不會洗版。
             Svc.Log.Information($"ModifyIndex: {before} -> {Plugin.Indexer} (arg={index}, relative={modify})");
             Plugin.Stage = Stage.Reading_Path;
         }
 
-        private bool _autoManageRotationPluginState = false;
+        private static readonly System.Reflection.FieldInfo AutoManageRotationField =
+            typeof(global::AutoDuty.Windows.Configuration).GetField(nameof(global::AutoDuty.Windows.Configuration.AutoManageRotationPluginState))!;
+
+        private readonly RotationStepOverride<global::AutoDuty.Windows.Configuration> _rotationStepOverride = new();
+
         public void Rotation(PathAction action)
         {
-            if (action.Arguments[0].Equals("off", StringComparison.InvariantCultureIgnoreCase))
+            var config = Plugin.Configuration;
+            bool isOff = action.Arguments[0].Equals("off", StringComparison.InvariantCultureIgnoreCase);
+            bool isOn = action.Arguments[0].Equals("on", StringComparison.InvariantCultureIgnoreCase);
+            // 路徑步驟不越過使用者「不管輪替」的設定：關著就整步不動作（路徑要的「這段不開打」也跟著不生效）。
+            if ((isOff || isOn) && !_rotationStepOverride.UserManages(config, config.AutoManageRotationPluginState))
             {
-                if (Plugin.Configuration.AutoManageRotationPluginState)
+                if (_rotationStepOverride.NoteSkip())
+                    Svc.Log.Information($"[AutoDuty] 「自動管理連段插件狀態」關著：路徑的 Rotation {action.Arguments[0]} 步驟不動輪替插件（不承租 Wrath Combo、不改它的選目標模式）；本場之後同類步驟不再記錄");
+                return;
+            }
+
+            if (isOff)
+            {
+                // 執行期仍寫 false：StageMoving 等處每 5 秒的重開看的就是這格，路徑要的「這段不開打」靠它壓住；存檔時換回使用者的值。
+                if (_rotationStepOverride.BeginOff(config, config.AutoManageRotationPluginState))
                 {
-                    _autoManageRotationPluginState = true;
-                    Plugin.Configuration.AutoManageRotationPluginState = false;
+                    ConfigOverrideHelper.RegisterInternal(AutoManageRotationField, config);
+                    config.AutoManageRotationPluginState = false;
                 }
                 Plugin.SetRotationPluginSettings(false, true);
             }
-            else if (action.Arguments[0].Equals("on", StringComparison.InvariantCultureIgnoreCase))
+            else if (isOn)
             {
-                if (_autoManageRotationPluginState)
-                    Plugin.Configuration.AutoManageRotationPluginState = true;
-
+                RestoreRotationStepOverride(null);
                 Plugin.SetRotationPluginSettings(true, true);
+            }
+        }
+
+        internal void ResetRotationStepSkipNotice() => _rotationStepOverride.ResetSkipNotice();
+
+        /// <summary>這一份設定要被真的改成 false 並存檔：不再還原，也撤銷存檔換值（否則存檔會寫回 OFF 之前的開）。回 true＝原本記著帳。</summary>
+        internal bool ForgetRotationStepOverride(global::AutoDuty.Windows.Configuration config)
+        {
+            if (!_rotationStepOverride.Forget(config))
+                return false;
+            ConfigOverrideHelper.UnregisterInternal(AutoManageRotationField, config);
+            return true;
+        }
+
+        /// <summary>
+        /// 把路徑 <c>Rotation OFF</c> 暫時關掉的「自動管理連段插件狀態」寫回開並撤銷存檔換值；沒記帳＝什麼都不做。
+        /// <paramref name="stopReason"/> 非 null＝停止時還原（記一行 Information）。要在 <c>ConfigOverrideHelper.Pop</c> 之前呼叫。
+        /// </summary>
+        internal void RestoreRotationStepOverride(string? stopReason)
+        {
+            foreach (var config in _rotationStepOverride.End())
+            {
+                config.AutoManageRotationPluginState = true;
+                ConfigOverrideHelper.UnregisterInternal(AutoManageRotationField, config);
+                if (stopReason != null)
+                    Svc.Log.Information($"路徑的 Rotation OFF 暫時關掉的「自動管理連段插件狀態」已在{stopReason}時還原為開");
             }
         }
 
@@ -295,25 +332,12 @@ namespace AutoDuty.Managers
         /// ForceAttack:停在定點主動打掉擋路的敵人,進入戰鬥後才往下走。
         /// </summary>
         /// <remarks>
-        /// 🔴 2026-08-30 由使用者實機 log 確認的根因(與台服在地化無關,國際服同樣會中):
-        /// 這一步靠「一般動作 1(自動攻擊)」起手,但 BossModReborn 的「自動攻擊管理」
-        /// (<c>ActionTweaksConfig.AutoAutos</c>)hook 了 <c>SetAutoAttackState</c>,
-        /// 而 <c>AutoAutosTweak.GetDesiredState</c> 的最後一行是
-        /// <code>return player.InCombat || ws.Client.CountdownRemaining &lt;= PrePullThreshold;</code>
-        /// <c>CountdownRemaining</c> 的型別是 <c>float?</c>,沒有倒數計時的時候是 null,
-        /// 而 C# 的提升比較讓 <c>null &lt;= 0.5f</c> 恆為 false ⇒
-        /// 只要「不在戰鬥中而且沒有倒數」,啟動自動攻擊就一律被否決
-        /// (BossModReborn 會 log <c>[AMEx] Prevented starting autoattacks</c>)。
-        /// ForceAttack 的前提正好就是「不在戰鬥中」,所以自動攻擊永遠送不出去、
-        /// <c>InCombat</c> 永遠不會變 true,整步就退化成純粹等 tot 毫秒 ——
-        /// 這就是使用者回報的「沒有自動攻擊擋路的障礙物,只有等時間」。
-        /// (實機 log 的六次 ForceAttack 全部剛好逾時 10.01 秒,其中五次伴隨上述 AMEx 訊息;
-        ///  另外兩次是連目標都沒鎖到 —— 500 毫秒的等目標那一段直接逾時。)
-        ///
-        /// 對應的修法有兩件:
+        /// 🔴 這一步靠「一般動作 1(自動攻擊)」起手,但 BossModReborn 的「自動攻擊管理」
+        /// (<c>ActionTweaksConfig.AutoAutos</c>)在「不在戰鬥中而且沒有倒數」時一律否決啟動自動攻擊
+        /// (BossModReborn 會 log <c>[AMEx] Prevented starting autoattacks</c>)。ForceAttack 的前提正好就是「不在戰鬥中」,
+        /// 不處理的話自動攻擊永遠送不出去,整步就退化成純粹等 tot 毫秒。所以:
         /// (1) 這一步期間暫時把 BossMod 的 AutoAutos 關掉,做完立刻還原;
         /// (2) 遊戲的切換敵人指令沒鎖到目標時,自己掃物件表補一個最近的可攻擊敵人。
-        /// 另外把目標與逾時狀況寫成 Information 級 log,下次看 log 就能直接判是哪一段沒過。
         /// </remarks>
         public unsafe void ForceAttack(PathAction action)
         {
@@ -621,6 +645,13 @@ namespace AutoDuty.Managers
 
                                      IGameObject target = gameObjects.OrderBy(GetDistanceToPlayer).First();
 
+                                     // 分隊先發只接 30 米內的（等待中原地停下）；更遠的照舊鎖定並走過去，不然每次檢查都會重送尋路。
+                                     if (GetDistanceToPlayer(target) < 30 && SquadronOpener.ShouldHold(target))
+                                     {
+                                         VNavmesh_IPCSubscriber.Path_Stop();
+                                         return false;
+                                     }
+
                                      if (AcquireTargetCheck(target) && GetDistanceToPlayer(target) < 30)
                                          VNavmesh_IPCSubscriber.Path_Stop();
                                      else
@@ -664,7 +695,12 @@ namespace AutoDuty.Managers
             if (!Player.Available)
                 return;
             Plugin.Action = $"ChatCommand: {action.Arguments[0]}";
-            _taskManager.Enqueue(() => Chat.ExecuteCommand(action.Arguments[0]), "ChatCommand");
+            _taskManager.Enqueue(() =>
+            {
+                BossMod_IPCSubscriber.NoteBmrAICommand(action.Arguments[0], Svc.ClientState.TerritoryType);
+                PathConfigJournal.RecordBeforeCommand(action.Arguments[0]);
+                Chat.ExecuteCommand(action.Arguments[0]);
+            }, "ChatCommand");
             _taskManager.Enqueue(() => Plugin.Action = "");
         }
 
@@ -687,14 +723,12 @@ namespace AutoDuty.Managers
         /// 等待 N 毫秒。
         /// </summary>
         /// <remarks>
-        /// 「跳過目前步驟」要把已經等掉的時間寫回路徑檔,所以這裡順便記下自己的一組計時
+        /// 「跳過目前步驟」要把已經等掉的時間記成這一步的等待,所以這裡記下自己的一組計時
         /// (<c>Plugin.WaitStepEndTick</c> / <c>Plugin.WaitStepDurationMs</c>)。
-        /// 🔴 不可以只靠 <c>EzThrottler.GetRemainingTime("Wait")</c> 反推:EzThrottler 的 key 是
-        /// 全域且永久的,上一次的等待被中止時(按停止、換區、按跳過)那個尚未到期的殘值會留下來,
-        /// 下一次 Wait 一開始就會量到「已經等了一段時間」的假象,而且完全不報錯。
+        /// 🔴 不可以只靠 <c>EzThrottler.GetRemainingTime("Wait")</c> 反推:EzThrottler 的 key 是全域且永久的,
+        /// 上一次的等待被中止時那個尚未到期的殘值會留下來,下一次 Wait 一開始就會量到「已經等了一段時間」的假象。
         /// 我們自己的計時只在 throttle 真的重新起算的那一刻寫入,所以不會有殘留。
-        /// ⚠️ StopForCombat 開著時前後各有一個「等脫戰」任務,那段時間不算等待時間 ——
-        /// 計時只涵蓋中間那段 throttle,那正是要寫回的值。
+        /// ⚠️ StopForCombat 開著時前後各有一個「等脫戰」任務,那段時間不算等待時間。
         /// </remarks>
         public unsafe void Wait(PathAction action)
         {
@@ -727,6 +761,7 @@ namespace AutoDuty.Managers
         {
             Plugin.Action = $"WaitFor: {action.Arguments[0]}";
             var waitForWhats = action.Arguments[0].Split(';');
+            // 下面幾個 -500 刻意不改用 SoftWait:它們真的會等到狀態翻轉,逾時也可能代表預期的轉場沒發生。
             switch (waitForWhats[0])
             {
                 case "Combat":
@@ -749,10 +784,11 @@ namespace AutoDuty.Managers
                     _taskManager.Enqueue(() => IsReady, int.MaxValue, "WaitFor-IsReady");
                     break;
                 case "DistanceTo":
-                    if (waitForWhats.Length < 3)
+                    if (waitForWhats.Length < 3 || !waitForWhats[1].TryGetVector3(out var position) || !float.TryParse(waitForWhats[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var distance))
+                    {
+                        Svc.Log.Warning($"WaitFor DistanceTo: 參數格式不對（應為 DistanceTo;x,y,z;距離），收到「{action.Arguments[0]}」，這一步不等待。");
                         return;
-                    if (waitForWhats[1].TryGetVector3(out var position)) return;
-                    if (float.TryParse(waitForWhats[2], out var distance)) return;
+                    }
 
                     _taskManager.Enqueue(() => Vector3.Distance(Player.Position, position) <= distance, int.MaxValue, $"WaitFor-DistanceTo({position})<={distance}");
                     break;
@@ -832,8 +868,39 @@ namespace AutoDuty.Managers
             Plugin.Action = $"MoveToObject: {objectDataId}";
 
             _taskManager.Enqueue(() => TryGetObjectIdByDataId(uint.Parse(objectDataId), out objectId), "MoveToObject-GetGameObject");
-            _taskManager.Enqueue(() => MovementHelper.Move(ResolveObject(objectId)), int.MaxValue, "MoveToObject-Move");
+            var gate = new NoProgressGate(MoveToObjectNoProgressMs, MoveToObjectMaxRestarts);
+            _taskManager.Enqueue(() => MoveToObjectStep(objectId, objectDataId, gate), int.MaxValue, "MoveToObject-Move");
             _taskManager.Enqueue(() => Plugin.Action = "");
+        }
+
+        internal const int MoveToObjectNoProgressMs = 15_000;
+        internal const int MoveToObjectMaxRestarts  = 2;
+
+        // 這一步不經 StageMoving,沒有 StuckHelper;只靠 vnav 的「沒有進展」讀值判斷卡住(讀不到＝0＝照舊等)。
+        private bool MoveToObjectStep(ulong? objectId, string objectDataId, NoProgressGate gate)
+        {
+            if (MovementHelper.Move(ResolveObject(objectId)))
+                return true;
+
+            int noProgressMs = VNavmesh_IPCSubscriber.Path_NoProgressMsOwned();
+            switch (gate.Observe(noProgressMs))
+            {
+                case NoProgressGate.Verdict.Restart:
+                    Svc.Log.Information($"[MoveToObject] 往物件 {objectDataId} 的路徑已 {noProgressMs / 1000} 秒沒有進展(門檻 {gate.ThresholdMs / 1000} 秒)。");
+                    Svc.Log.Information($"[MoveToObject] 停掉路徑重新尋路(第 {gate.Restarts}/{gate.MaxRestarts} 次)。");
+                    VNavmesh_IPCSubscriber.StopOwnNavigation();
+                    return false;
+                case NoProgressGate.Verdict.GiveUp:
+                    Svc.Log.Information($"[MoveToObject] 往物件 {objectDataId} 的路徑已 {noProgressMs / 1000} 秒沒有進展(門檻 {gate.ThresholdMs / 1000} 秒)。");
+                    Svc.Log.Information($"[MoveToObject] 重新尋路 {gate.MaxRestarts} 次後仍走不動,放棄移動、跳過這一步。");
+                    Svc.Chat.Print($"走向物件 {objectDataId} 時卡住:重新尋路 {gate.MaxRestarts} 次仍沒有進展,已放棄移動並跳過這一步。", "AutoDuty");
+                    VNavmesh_IPCSubscriber.StopOwnNavigation();
+                    // 與 Interactable 找不到目標同一個失敗出口:先清 Action 再中止任務鏈,否則 CheckFinishing 以為還在忙。
+                    Plugin.Action = "";
+                    _taskManager.Abort();
+                    return true;
+            }
+            return false;
         }
 
         public void TreasureCoffer(PathAction _)
@@ -859,7 +926,7 @@ namespace AutoDuty.Managers
             if (!TryGetObjectIdRegex(action.Arguments[0], out var objectDataId)) return;
 
             // 閉包只捕獲 GameObjectId;TargetCheck 會反覆重跑直到成功,
-            // 期間目標消失時原本會解參考已釋放的位址,並把它交給 Svc.Targets.Target。
+            // 期間目標消失時不可以解參考已釋放的位址,更不可以把它交給 Svc.Targets.Target。
             ulong? objectId = null;
             Plugin.Action = $"Target: {objectDataId}";
 
@@ -870,8 +937,11 @@ namespace AutoDuty.Managers
 
         public void ClickTalk(PathAction action) => _taskManager.Enqueue(() => AddonHelper.ClickTalk(), "ClickTalk");
 
-        private unsafe bool InteractableCheck(IGameObject? gameObject)
+        private unsafe bool InteractableCheck(IGameObject? gameObject, OpenedTreasureInteract.Attempt attempt)
         {
+            if (attempt.StartMs < 0)
+                attempt.StartMs = Environment.TickCount64;
+
             if (Conditions.Instance()->Mounted || Conditions.Instance()->RidingPillion)
             {
                 Plugin.Action = "";
@@ -914,9 +984,16 @@ namespace AutoDuty.Managers
                 return true;
             }
 
+            // 寶箱開了之後再互動也拿不到東西，舊行為會對著它每秒互動一次、直到它約 5 秒後消失。
+            if (Plugin.Configuration.FinishInteractOnOpenedTreasure && OpenedTreasureInteract.IsOpenedDungeonCoffer(gameObject))
+            {
+                OpenedTreasureInteract.LogFinished(gameObject, attempt);
+                return true;
+            }
+
             // 只快取 DataId 這個純量。傳進來的 gameObject 是呼叫端每幀用 ResolveObject
             // (依 GameObjectId 查表)重解出來的,所以此刻讀它的欄位是安全的;但不能把物件
-            // 本身留到後續的幀——那等於持有一根建構時就凍結、之後永不重解析的原生指標。
+            // 本身留到後續的幀——包裝是共用的、位址會被就地改寫。
             var targetDataId = gameObject.BaseId;
 
             // TryGetObjectByDataId 是「找最近的同 DataId 物件」,要對整個物件表做距離排序。
@@ -948,27 +1025,44 @@ namespace AutoDuty.Managers
                 if (VNavmesh_IPCSubscriber.Path_IsRunning())
                     VNavmesh_IPCSubscriber.Path_Stop();
                 InteractWithObject(target);
+                if (attempt.FirstInteractMs < 0)
+                    attempt.FirstInteractMs = Environment.TickCount64;
             }
 
             return false;
         }
         // 參數收 GameObjectId 而不是 IGameObject:下面每個任務都在後續的幀執行,
-        // 捕獲 IGameObject 等於跨幀持有一根建構時就凍結的原生指標。
-        private unsafe void Interactable(ulong? objectId)
+        // 捕獲 IGameObject 等於跨幀持有一根原生指標。
+        // alreadyDone:這一步的目的另外有證據可認時才給,成立就不再互動、立刻把移動還給 BossMod。
+        // 不給＝只認開關變成不可選取那一套。
+        private unsafe void Interactable(ulong? objectId, Func<bool>? alreadyDone = null)
         {
             _taskManager.Enqueue(() => BossMod_IPCSubscriber.SetMovement(false));
-            // InteractableCheck 回 true ＝ 放棄(七個分支都印 "giving up")。放棄時一定要清空
+            var attempt = new OpenedTreasureInteract.Attempt();
+            // InteractableCheck 回 true ＝ 放棄。放棄時一定要清空
             // Action:CheckFinishing 只認 Action 是不是空字串來判斷「這步做完了沒」,漏清空
             // 會讓它白等一輪 60 秒逃生口才退本。這是唯一呼叫點,在這裡清等同於逐個分支清。
             _taskManager.Enqueue(() =>
                                  {
-                                     if (!InteractableCheck(ResolveObject(objectId)))
+                                     if (alreadyDone?.Invoke() == true)
+                                     {
+                                         // 後面的 LoopCheck 看到開關還可選取會整段重排,所以連剩下的任務一起丟掉。
+                                         _taskManager.Abort();
+                                         if (VNavmesh_IPCSubscriber.Path_IsRunning())
+                                             VNavmesh_IPCSubscriber.Path_Stop();
+                                         BossMod_IPCSubscriber.SetMovement(true);
+                                         Plugin.Action = "";
+                                         return true;
+                                     }
+
+                                     if (!InteractableCheck(ResolveObject(objectId), attempt))
                                          return false;
 
                                      Plugin.Action = "";
                                      return true;
                                  }, "Interactable-InteractableCheck");
-            _taskManager.Enqueue(() => IsCasting, 500, "Interactable-WaitIsCasting");
+            // 施法本來就在 InteractableCheck 裡等完了;這裡只接「點完對話框才起跑」的施法,沒等到是常態。
+            _taskManager.Enqueue(SoftWait.Until(() => IsCasting, 500), "Interactable-WaitIsCasting");
             _taskManager.Enqueue(() => !IsCasting, "Interactable-WaitNotIsCasting");
             _taskManager.Enqueue(() => BossMod_IPCSubscriber.SetMovement(true));
             _taskManager.DelayNext("Interactable-DelayNext100", 100);
@@ -1010,7 +1104,7 @@ namespace AutoDuty.Managers
                         if (next != null)
                         {
                             Svc.Log.Debug($"Interactable - Looping because {next.Name} is still Targetable: {next.IsTargetable} and we did not change conditions,  Position: {next.Position} Distance: {GetDistanceToPlayer(next.Position)}");
-                            Interactable(nextObjectId);
+                            Interactable(nextObjectId, alreadyDone);
                         }
                     }
                 }
@@ -1042,7 +1136,25 @@ namespace AutoDuty.Managers
             // 快 40 幾秒才會變成 IsTargetable（推測是伺服器依序處理每個玩家的領取）。TaskManager 的
             // 預設逾時只有 10 秒（TimeLimitMS），而 AutoDuty 的實例是 AbortOnTimeout=false ⇒ 逾時會
             // 直接放行往下跑、objectId 還是 null，接著整個互動被放棄，材料永遠拿不到。拉長到 90 秒。
-            _taskManager.Enqueue(() => Player.Character->InCombat || (objectId = Svc.Objects.Where(x => x.BaseId.EqualsAny(dataIds) && x.IsTargetable).OrderBy(GetDistanceToPlayer).FirstOrDefault()?.GameObjectId) != null, 90000, "Interactable-GetGameObjectUnlessInCombat");
+            InteractableWaitDiag waitDiag = new();
+            _taskManager.Enqueue(() =>
+            {
+                if (Player.Character->InCombat || (objectId = Svc.Objects.Where(x => dataIds.Contains(x.BaseId) && x.IsTargetable).OrderBy(GetDistanceToPlayer).FirstOrDefault()?.GameObjectId) != null)
+                {
+                    waitDiag.LogResolvedIfLogged(objectId != null);
+                    return true;
+                }
+
+                // objectId 留 null ⇒ 下面的 InCombatCheck 會把這一步收掉。
+                if (SastashaDoorSwitchSpent(dataIds))
+                {
+                    Svc.Log.Information($"[Interactable] 第 {Plugin.Indexer} 步:暗門已經打開、隱藏開關不能再按,跳過這一步。");
+                    return true;
+                }
+
+                waitDiag.LogOnceIfSlow(dataIds);
+                return false;
+            }, 90000, "Interactable-GetGameObjectUnlessInCombat");
             _taskManager.Enqueue(() => { Plugin.Action = $"Interactable: {ResolveObject(objectId)?.BaseId}"; }, "Interactable-SetActionVar");
             _taskManager.Enqueue(() =>
             {
@@ -1066,9 +1178,69 @@ namespace AutoDuty.Managers
             _taskManager.Enqueue(() => Interactable(objectId), "Interactable-InteractableLoop");
         }
 
+        // 沙斯塔夏溶洞的隱藏開關要按兩次:第一次叫出銳牙夸爾,打完之後第二次才開暗門。
+        private const uint SastashaTerritory    = 1036;
+        private const uint SastashaHiddenSwitch = 2000216;
+        private const uint SastashaChopper      = 411;
+
+        // 副本目標依 InstanceContentTextData 的順序:0＝打開珊瑚機關、1＝開放暗門。讀不到目標時回 false。
+        private static readonly PathActionConditionToDo SastashaDoorOpened = new() { index = 1, count = 1, operatorValue = ">=" };
+
+        /// <summary>暗門已開、隱藏開關不會再恢復可選取。只認沙斯塔夏的這一個開關。</summary>
+        private static bool SastashaDoorSwitchSpent(List<uint> dataIds) =>
+            Svc.ClientState.TerritoryType == SastashaTerritory && dataIds is [SastashaHiddenSwitch] &&
+            StepPolicies.SpentSwitchSkippable(Svc.Condition[ConditionFlag.InCombat],
+                                              Svc.Objects.Any(x => x.BaseId == SastashaHiddenSwitch && x.IsTargetable),
+                                              SastashaDoorOpened.IsFulfilled());
+
+        /// <summary>隱藏開關已經把銳牙夸爾叫出來(誰按的都算)。每次重查物件表,不留物件。</summary>
+        private static unsafe bool SastashaChopperSummoned()
+        {
+            var boss = Svc.Objects.OfType<IBattleNpc>().FirstOrDefault(x => x.BaseId == SastashaChopper);
+            if (!StepPolicies.BossSwitchDone(boss != null, boss != null && boss.Struct()->InCombat, boss is { IsDead: true }))
+                return false;
+
+            Svc.Log.Information($"[Interactable] 第 {Plugin.Indexer} 步:隱藏開關已叫出首領,這一步完成、恢復移動。");
+            return true;
+        }
+
+        /// <summary>
+        /// 等可互動物件的診斷:脫戰後超過 <see cref="SlowMs"/> 還等不到可選取的同 DataId 物件,記一次現場
+        /// （物件在不在、可不可選、距離）;之後等到了再記一行結果。只記、不改行為。
+        /// </summary>
+        private sealed class InteractableWaitDiag
+        {
+            private const long SlowMs = 10_000;
+            private long _startMs = -1;
+            private bool _logged;
+
+            public void LogOnceIfSlow(List<uint> dataIds)
+            {
+                long now = Environment.TickCount64;
+                if (_startMs < 0)
+                    _startMs = now;
+                if (_logged || now - _startMs < SlowMs)
+                    return;
+
+                _logged = true;
+                List<string> seen = [];
+                foreach (IGameObject obj in Svc.Objects)
+                    if (dataIds.Contains(obj.BaseId))
+                        seen.Add($"{obj.Name.TextValue}#{obj.BaseId} 可選取={obj.IsTargetable} 距離={GetDistanceToPlayer(obj):F1}m 種類={obj.ObjectKind}");
+                Svc.Log.Information($"[Interactable] 等可互動物件已 {(now - _startMs) / 1000} 秒（DataId {string.Join("/", dataIds)}，第 {Plugin.Indexer} 步，戰鬥中={Svc.Condition[ConditionFlag.InCombat]}）："
+                                  + (seen.Count == 0 ? "物件表裡沒有同 DataId 的物件" : string.Join("；", seen)));
+            }
+
+            public void LogResolvedIfLogged(bool found)
+            {
+                if (_logged)
+                    Svc.Log.Information($"[Interactable] 等了 {(Environment.TickCount64 - _startMs) / 1000} 秒後{(found ? "找到可選取的物件" : "進入戰鬥")}，繼續這一步");
+            }
+        }
+
         private bool TryGetObjectIdRegex(string input, out string output) => (RegexHelper.ObjectIdRegex().Match(input).Success ? output = RegexHelper.ObjectIdRegex().Match(input).Captures.First().Value : output = string.Empty) != string.Empty;
 
-        private bool BossCheck()
+        private bool BossCheck(UrgentAddState urgent)
         {
             if (!Svc.Condition[ConditionFlag.InCombat])
                 return true;
@@ -1076,22 +1248,167 @@ namespace AutoDuty.Managers
             
             if (EzThrottler.Throttle("PositionalChecker", 25) && ReflectionHelper.Avarice_Reflection.PositionalChanged(out Positional positional))
                 BossMod_IPCSubscriber.SetPositional(positional);
+
+            if (EzThrottler.Throttle("Boss-UrgentAdds", 250))
+                TargetUrgentAdd(urgent);
             
             return false;
         }
 
-        private unsafe bool BossMoveCheck(Vector3 bossV3)
+        // 一場王戰一份；只存 id，物件每次重查（IObjectTable 的包裝跨幀會換人）。
+        private sealed class UrgentAddState
+        {
+            public bool  SwitchedAway;
+            public ulong LastLoggedId;
+            public bool  Unavailable; // 舊版 BMR 沒有這支端點：這一場不再問，免得每 250 ms 擲一次例外
+            public bool  PrioritiesUnavailable; // 同上，只對優先度端點；沒有就照「手上已在清單裡就不動」
+            public bool  PrioritiesMismatchLogged;
+            public ulong LastPriorityFrom, LastPriorityTo;
+        }
+
+        /// <summary>
+        /// BMR 首領模組標記為限時必殺（時限內沒打掉會致死）的小怪在場時把目標切過去；
+        /// 切過去之後目標空了或死了才切回王，手上還有活目標就不動；
+        /// BMR 有給優先度時，手上那隻在清單裡但有嚴格更高優先度的活目標就換過去（同優先度不換，免得來回切）。
+        /// </summary>
+        private void TargetUrgentAdd(UrgentAddState state)
+        {
+            if (state.Unavailable || !Plugin.Configuration.BossTargetUrgentAdds || Plugin.Configuration.UsingAlternativeBossPlugin || !BossModReborn_IPCSubscriber.IsEnabled)
+                return;
+
+            IGameObject? current       = Svc.Targets.Target;
+            bool         currentUsable = current is { IsDead: false, IsTargetable: true };
+            ulong[]?     ids           = BossModReborn_IPCSubscriber.UrgentKillTargets();
+            if (ids == null)
+            {
+                state.Unavailable = true;
+                return;
+            }
+            if (ids.Length > 0)
+            {
+                Wrath_IPCSubscriber.HoldManualTargeting(Environment.TickCount64);
+                int[]? prios = UrgentPriorities(state, ids.Length);
+                int    ci    = currentUsable ? Array.IndexOf(ids, current!.GameObjectId) : -1;
+                if (ci >= 0)
+                {
+                    if (prios != null)
+                        SwitchToHigherPriority(state, ids, prios, ci, current!);
+                    return;
+                }
+                // 選著隊友（補師要復活之類）不搶。
+                if (currentUsable && (current is Dalamud.Game.ClientState.Objects.SubKinds.IPlayerCharacter || current is IBattleNpc { BattleNpcKind: Dalamud.Game.ClientState.Objects.Enums.BattleNpcSubKind.NpcPartyMember }))
+                    return;
+
+                foreach (int i in UrgentPriorityRules.Order(ids.Length, prios))
+                {
+                    ulong        id  = ids[i];
+                    IGameObject? add = Svc.Objects.SearchById(id);
+                    if (add is not { IsDead: false, IsTargetable: true })
+                        continue;
+                    string from = current?.Name.TextValue ?? "（無）";
+                    Svc.Targets.Target = add;
+                    state.SwitchedAway = true;
+                    if (state.LastLoggedId != id)
+                    {
+                        state.LastLoggedId = id;
+                        Svc.Log.Information($"[Boss] BMR 首領模組標記「{add.Name.TextValue}」為限時必殺目標（時限內沒打掉會致死）{(prios != null ? $"，優先度 {prios[i]}" : "")}，目標從 {from} 切過去。");
+                    }
+                    return;
+                }
+                return;
+            }
+
+            if (!state.SwitchedAway)
+                return;
+            if (currentUsable)
+            {
+                state.SwitchedAway = false;
+                return;
+            }
+            IGameObject? boss = Plugin.BossObject ?? GetBossObject();
+            if (boss is { IsDead: false, IsTargetable: true })
+            {
+                Svc.Targets.Target = boss;
+                state.SwitchedAway = false;
+                Svc.Log.Information($"[Boss] 限時必殺目標已清掉，目標切回首領「{boss.Name.TextValue}」。");
+            }
+        }
+
+        // null＝退回不看優先度（舊版 BMR 沒這支端點，或長度和目標清單對不上）。
+        private static int[]? UrgentPriorities(UrgentAddState state, int count)
+        {
+            if (state.PrioritiesUnavailable)
+                return null;
+            int[]? prios = BossModReborn_IPCSubscriber.UrgentKillPriorities();
+            if (prios == null)
+            {
+                state.PrioritiesUnavailable = true;
+                Svc.Log.Information("[Boss] BMR 沒有 Hints.UrgentKillPriorities（舊版）：限時必殺目標照清單順序，手上已在清單裡就不換。");
+                return null;
+            }
+            if (prios.Length == count)
+                return prios;
+            if (!state.PrioritiesMismatchLogged)
+            {
+                state.PrioritiesMismatchLogged = true;
+                Svc.Log.Information($"[Boss] BMR 的限時必殺優先度有 {prios.Length} 筆、目標有 {count} 筆對不上：這次不看優先度。");
+            }
+            return null;
+        }
+
+        private static void SwitchToHigherPriority(UrgentAddState state, ulong[] ids, int[] prios, int ci, IGameObject current)
+        {
+            int best = UrgentPriorityRules.HigherThanCurrent(prios, ci, i => Svc.Objects.SearchById(ids[i]) is { IsDead: false, IsTargetable: true });
+            if (best < 0)
+                return;
+            IGameObject? add = Svc.Objects.SearchById(ids[best]);
+            if (add == null)
+                return;
+            Svc.Targets.Target = add;
+            state.SwitchedAway = true;
+            if (state.LastPriorityFrom == current.GameObjectId && state.LastPriorityTo == ids[best])
+                return;
+            state.LastPriorityFrom = current.GameObjectId;
+            state.LastPriorityTo   = ids[best];
+            state.LastLoggedId     = ids[best];
+            Svc.Log.Information($"[Boss] 限時必殺目標依優先度換目標：從「{current.Name.TextValue}」（優先度 {prios[ci]}）換到「{add.Name.TextValue}」（優先度 {prios[best]}）。");
+        }
+
+        // MovementHelper.Move 的預設最後一點容許值;Boss-MoveCheck 一直是用預設值呼叫它。
+        private const float BossArriveDistance = 0.25f;
+
+        private unsafe bool BossMoveCheck(Vector3 bossV3, ApproachRetry approach)
         {
             if (Plugin.BossObject != null && Plugin.BossObject.Struct()->InCombat)
             {
                 VNavmesh_IPCSubscriber.Path_Stop();
                 return true;
             }
-            return MovementHelper.Move(bossV3);
+
+            // 走不到王點時不再每幀重排,但這一步照舊等到王開戰或時限到才結束:提早結束會讓後面的等開戰提早逾時。
+            float dist = Vector3.Distance(bossV3, Player.Position);
+            if (bossV3 != Vector3.Zero && dist > BossArriveDistance && approach.ShouldHold(NavIdleAndReady(), dist, Environment.TickCount64))
+            {
+                if (!approach.HoldAnnounced)
+                {
+                    approach.HoldAnnounced = true;
+                    Svc.Log.Information($"[Boss] 往王點 {bossV3} 的路徑連續 {approach.Failures} 次結束卻沒更接近(還差 {dist:F1} 米),"
+                                        + $"改成每 {ApproachRetry.RetryIntervalMs / 1000} 秒才重排一次,直到王開戰或這一步時限到。");
+                }
+                return false;
+            }
+            return MovementHelper.Move(bossV3, 0.25f, BossArriveDistance);
         }
+
+        // vnavmesh 閒著(沒在找路也沒有路徑點)、玩家與導航都就緒:此刻呼叫 MovementHelper.Move 會真的排一條新路徑。
+        private static bool NavIdleAndReady() => !VNavmesh_IPCSubscriber.SimpleMove_PathfindInProgress() && VNavmesh_IPCSubscriber.Path_NumWaypoints() == 0
+                                                 && IsReady && VNavmesh_IPCSubscriber.Nav_IsReady();
 
         // 收 GameObjectId 而不是 IGameObject:清單是在前一幀建的,IObjectTable 的包裝是
         // 每格共用、存取時就地改寫 Address ⇒ 跨幀持有會靜默換人或懸空。id 在建清單那一幀抄走。
+        // 一個王步驟只提示一次「寶箱沒開」。
+        private bool _bossChestSkipNotified;
+
         private void BossLoot(List<ulong>? objectIds, int index)
         {
             if (objectIds == null || objectIds.Count < 1)
@@ -1101,43 +1418,259 @@ namespace AutoDuty.Managers
             }
 
             ulong chestId = objectIds[index];
+            var approach = new BossLootLogic.ChestApproach();
 
-            _taskManager.Enqueue(() => MovementHelper.Move(ResolveObject(chestId), 0.25f, 1f), "BossLoot-MoveToChest");
-            this.Wait(new PathAction() { Arguments = ["250"] });
-
-            // 走到寶箱旁邊不會自動開啟它 —— 這裡原本只有移動、從沒呼叫過互動,寶箱永遠原封不動。
-            Interactable(chestId);
-
+            _taskManager.Enqueue(() => MoveToChest(chestId, approach), "BossLoot-MoveToChest");
+            // 開不開要等走完才知道,所以後面的任務在這一步執行時才排進佇列。
             _taskManager.Enqueue(() =>
             {
-                index++;
-                if (objectIds.Count > index)
-                    BossLoot(objectIds, index);
+                if (approach.Arrived)
+                {
+                    this.Wait(new PathAction() { Arguments = ["250"] });
+
+                    // 走到寶箱旁邊不會自動開啟它,要自己呼叫互動。
+                    Interactable(chestId);
+                }
                 else
-                    _taskManager.DelayNext("BossLoot-WaitASecToLootChest", 1000);
-            }, "BossLoot-LoopOrDelay");
+                {
+                    if (VNavmesh_IPCSubscriber.Path_IsRunning())
+                        VNavmesh_IPCSubscriber.Path_Stop();
+                    Svc.Log.Information($"[BossLoot] 寶箱 {chestId:X} {(approach.GaveUp ? "走不過去" : "移動逾時還沒走到")},不開它、直接往下走。");
+                    if (!_bossChestSkipNotified)
+                    {
+                        _bossChestSkipNotified = true;
+                        Svc.Chat.Print("Could not reach a boss treasure coffer, so it was left unopened and the route continues.".Loc(), "AutoDuty");
+                    }
+                }
+
+                _taskManager.Enqueue(() =>
+                {
+                    index++;
+                    if (objectIds.Count > index)
+                        BossLoot(objectIds, index);
+                    else
+                        _taskManager.DelayNext("BossLoot-WaitASecToLootChest", 1000);
+                }, "BossLoot-LoopOrDelay");
+            }, "BossLoot-OpenChest");
         }
+
+        private bool MoveToChest(ulong chestId, BossLootLogic.ChestApproach approach)
+        {
+            var chest = ResolveObject(chestId);
+            if (chest == null)
+            {
+                approach.Arrived = true;
+                return true;
+            }
+
+            switch (BossLootLogic.Judge(approach, NavIdleAndReady(), Vector3.Distance(chest.Position, Player.Position), GetBattleDistanceToPlayer(chest)))
+            {
+                case BossLootLogic.ChestStep.InReach:
+                    approach.Arrived = true;
+                    return true;
+                case BossLootLogic.ChestStep.GiveUp:
+                    approach.GaveUp = true;
+                    return true;
+            }
+
+            if (!MovementHelper.Move(chest, 0.25f, BossLootLogic.ArriveDistance))
+                return false;
+            approach.Arrived = true;
+            return true;
+        }
+
+        // 一個王步驟一份;只存 id,物件每次重查。
+        private sealed class BossFightState(int index, PathAction step)
+        {
+            public readonly int        Index = index;
+            public readonly PathAction Step  = step;
+            public int    Retries;
+            public ulong  ChosenId;
+            public uint   ChosenBaseId;
+            public bool   Engaged;
+            public bool   SawDead;
+
+            public void Remember(IBattleChara? boss)
+            {
+                if (boss == null || boss.GameObjectId == ChosenId)
+                    return;
+                ChosenId     = boss.GameObjectId;
+                ChosenBaseId = boss.BaseId;
+                SawDead      = false;
+            }
+
+            public void Observe()
+            {
+                if (Svc.Condition[ConditionFlag.InCombat])
+                    Engaged = true;
+                IBattleChara? boss = Plugin.BossObject;
+                if (boss == null)
+                    return;
+                Remember(boss);
+                if (boss.IsDead)
+                    SawDead = true;
+            }
+
+            public void ResetAttempt()
+            {
+                ChosenId     = 0;
+                ChosenBaseId = 0;
+                Engaged      = false;
+                SawDead      = false;
+            }
+        }
+
+        private static (int Index, ulong Id) _lastBossPickLogged = (-1, 0);
+
+        /// <summary>選王診斷:同一步同一隻只記一次;附上舊規則會選誰,好對照選錯怪的回報。</summary>
+        internal static void LogBossPick(string where, int index, Vector3 bossPoint, IGameObject? pick)
+        {
+            ulong id = pick?.GameObjectId ?? 0;
+            if (_lastBossPickLogged == (index, id))
+                return;
+            _lastBossPickLogged = (index, id);
+            Svc.Log.Information($"[Boss] 第 {index} 步選王({where}):選中 {DescribeBossObject(pick, bossPoint)};舊規則(玩家 25 米內第一個有首領圖示或 BMR 模組)會選 {DescribeBossObject(GetBossObject(25), bossPoint)}。");
+        }
+
+        internal static string DescribeBossObject(IGameObject? o, Vector3 bossPoint)
+        {
+            if (o == null)
+                return "（無）";
+            // 玩家角色名不進 log。
+            string name = o is Dalamud.Game.ClientState.Objects.SubKinds.IPlayerCharacter ? "玩家" : o.Name.TextValue;
+            string toPoint = bossPoint == Vector3.Zero ? "?" : Vector3.Distance(o.Position, bossPoint).ToString("F1");
+            return $"「{name}」BaseId {o.BaseId}、距玩家 {GetDistanceToPlayer(o):F1} 米、距王點 {toPoint} 米、{(o.IsDead ? "已倒下" : "活著")}、{(o.IsTargetable ? "可選取" : "不可選取")}、"
+                   + $"首領圖示={IsBossFromIcon(o)}、BMR 模組={BossMod_IPCSubscriber.HasModuleByDataId(o.BaseId)}";
+        }
+
+        /// <summary>王步驟脫戰後的完成判定:打完才放行;沒打完就重來,重來用完停在這一步。</summary>
+        private bool? VerifyBossStep(BossFightState fight, Action retry)
+        {
+            // 死亡交給 DeathHelper(它會清掉任務),這裡不搶著判。
+            if (DeathHelper.DeathState != PlayerLifeState.Alive)
+                return false;
+
+            fight.Observe();
+            IBattleChara? chosen       = fight.ChosenId != 0 ? Svc.Objects.SearchById(fight.ChosenId) as IBattleChara : null;
+            bool          presentAlive = chosen is { IsDead: false };
+            bool          targetable   = chosen?.IsTargetable ?? false;
+            bool          liveNear     = LiveBossNearPoint(fight.Step.Position, BossLiveCheckRadius, fight.ChosenBaseId);
+            bool          dutyComplete = Plugin.DutyState == DutyState.DutyComplete;
+            bool          done         = StepPolicies.BossStepDone(dutyComplete, fight.SawDead, presentAlive, targetable, fight.Engaged, liveNear);
+
+            string chosenText = chosen != null ? DescribeBossObject(chosen, fight.Step.Position)
+                                : fight.ChosenId != 0 ? $"BaseId {fight.ChosenBaseId}(已不在物件表)" : "（沒選到）";
+            Svc.Log.Information($"[Boss] 第 {fight.Index} 步王戰結束判定(第 {fight.Retries + 1} 次):選中 {chosenText};進過戰鬥={fight.Engaged}、看到倒下={fight.SawDead}、"
+                                + $"副本完成={dutyComplete}、王點 {BossLiveCheckRadius:F0} 米內還有活著的首領={liveNear};目前目標 {DescribeBossObject(Svc.Targets.Target, fight.Step.Position)}"
+                                + $" ⇒ {(done ? "算打完,往下走" : "沒打完")}。");
+            if (done)
+                return true;
+
+            if (fight.Retries < StepPolicies.BossStepMaxRetries)
+            {
+                fight.Retries++;
+                fight.ResetAttempt();
+                Plugin.BossObject = null;
+                Svc.Log.Information($"[Boss] 第 {fight.Index} 步首領還沒打下來,重新靠近並選王(第 {fight.Retries}／{StepPolicies.BossStepMaxRetries} 次重來)。");
+                retry();
+                return true;
+            }
+
+            Svc.Log.Information($"[Boss] 第 {fight.Index} 步重來 {StepPolicies.BossStepMaxRetries} 次後首領仍沒打下來,停在這一步等玩家接手。");
+            Svc.Chat.Print("Boss step ?? (??): the boss was still not defeated after ?? retries. AutoDuty stopped at this step; please take over.".Loc(fight.Index, fight.Step.Note, StepPolicies.BossStepMaxRetries), "AutoDuty");
+            Plugin.StopAtBossStep();
+            return true;
+        }
+
+        private const float BossLiveCheckRadius = 25f;
 
         public void Boss(PathAction action)
         {
             Svc.Log.Info($"Starting Action Boss: {Plugin.BossObject?.Name.TextValue ?? "null"}");
             int index = 0;
             List<ulong>? treasureCofferObjects = null;
+            HashSet<ulong>? preFightCoffers = null;
             Plugin.SkipTreasureCoffer = false;
+            _bossChestSkipNotified = false;
             StopForCombat(new PathAction() { Arguments = ["true", "noWait"] });
-            _taskManager.Enqueue(() => BossMoveCheck(action.Position),                           "Boss-MoveCheck");
-            if (Plugin.BossObject == null)
-                _taskManager.Enqueue(() => (Plugin.BossObject = GetBossObject()) != null, "Boss-GetBossObject");
-            _taskManager.Enqueue(() => Plugin.Action = $"Boss: {Plugin.BossObject?.Name.TextValue ?? ""}", "Boss-SetActionVar");
-            _taskManager.Enqueue(() => Svc.Targets.Target = Plugin.BossObject, "Boss-SetTarget");
-            _taskManager.Enqueue(() => Svc.Condition[ConditionFlag.InCombat], "Boss-WaitInCombat");
-            _taskManager.Enqueue(() => BossCheck(), int.MaxValue, "Boss-BossCheck");
+            var fight = new BossFightState(Plugin.Indexer, action);
+            EnqueueBossAttempt(immediate: false);
             _taskManager.Enqueue(() => { Plugin.BossObject = null; }, "Boss-ClearBossObject");
+
+            // 重來時用 EnqueueImmediate 插在後面的清王／撿寶之前。
+            void EnqueueBossAttempt(bool immediate)
+            {
+                void Add(Func<bool?> task, string name, int timeLimitMs = 0)
+                {
+                    if (immediate)
+                    {
+                        if (timeLimitMs > 0) _taskManager.EnqueueImmediate(task, timeLimitMs, name);
+                        else _taskManager.EnqueueImmediate(task, name);
+                    }
+                    else if (timeLimitMs > 0) _taskManager.Enqueue(task, timeLimitMs, name);
+                    else _taskManager.Enqueue(task, name);
+                }
+
+                var approach = new ApproachRetry();
+                var urgent = new UrgentAddState();
+                Add(() => BossMoveCheck(action.Position, approach), "Boss-MoveCheck");
+                Add(() =>
+                {
+                    if (Plugin.BossObject == null && (Plugin.BossObject = GetBossObjectForStep(action.Position, 100, 0)) == null)
+                        return false;
+                    LogBossPick("開打前", fight.Index, action.Position, Plugin.BossObject);
+                    return true;
+                }, "Boss-GetBossObject");
+                Add(() => { Plugin.Action = $"Boss: {Plugin.BossObject?.Name.TextValue ?? ""}"; return true; }, "Boss-SetActionVar");
+                Add(() =>
+                {
+                    Svc.Targets.Target = Plugin.BossObject;
+                    fight.Remember(Plugin.BossObject);
+                    Svc.Log.Information($"[Boss] 第 {fight.Index} 步設目標(第 {fight.Retries + 1} 次):預期 {DescribeBossObject(Plugin.BossObject, action.Position)};實際目標 {DescribeBossObject(Svc.Targets.Target, action.Position)}。");
+                    return true;
+                }, "Boss-SetTarget");
+                Add(() =>
+                {
+                    fight.Observe();
+                    if (!Svc.Condition[ConditionFlag.InCombat])
+                        return false;
+                    // 只撿王的寶箱:王還活著時就在場的寶箱不會是這隻王的。確認不了王還活著就不記,照舊全撿。
+                    if (Plugin.Configuration.LootTreasure && Plugin.Configuration.LootBossTreasureOnly && GetBossObject() is { IsDead: false })
+                        preFightCoffers = GetObjectsByObjectKind(Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Treasure)?.Select(x => x.GameObjectId).ToHashSet();
+                    return true;
+                }, "Boss-WaitInCombat");
+                Add(() => { fight.Observe(); return BossCheck(urgent); }, "Boss-BossCheck", int.MaxValue);
+                Add(() => VerifyBossStep(fight, () => EnqueueBossAttempt(immediate: true)), "Boss-Verify");
+            }
 
             if (Plugin.Configuration.LootTreasure)
             {
+                // 撿寶點(上游語意):第一個參數帶座標時只撿那個點附近的寶箱,找不到也不退回玩家周圍的掃描。
+                bool hasLootPoint = BossLootLogic.TryParseLootPoint(action.Arguments, out Vector3 lootPoint, out float lootRange, out string? lootProblem);
+                if (lootProblem != null)
+                    Svc.Log.Information($"[BossLoot] 王步驟「{action.Note}」的撿寶點參數[{string.Join(", ", action.Arguments)}]{lootProblem}"
+                                        + (hasLootPoint ? "。" : ",照舊撿玩家 50 米內的寶箱。"));
+
                 _taskManager.DelayNext("Boss-TreasureDelay", 1000);
-                _taskManager.Enqueue(() => treasureCofferObjects = GetObjectsByObjectKind(Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Treasure)?.Where(x => BelowDistanceToPlayer(x.Position, 50, 10)).Select(x => x.GameObjectId).ToList(), "Boss-GetTreasureChests");
+                _taskManager.Enqueue(() =>
+                {
+                    if (hasLootPoint)
+                    {
+                        List<IGameObject>? treasures = GetObjectsByObjectKind(Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Treasure);
+                        treasureCofferObjects = treasures?.Where(x => BelowDistanceToPoint(x.Position, lootPoint, lootRange, BossLootLogic.LootHeightRange)).Select(x => x.GameObjectId).ToList();
+                        int nearPlayer = treasures?.Count(x => BelowDistanceToPlayer(x.Position, BossLootLogic.NearPlayerRange, BossLootLogic.LootHeightRange)) ?? 0;
+                        Svc.Log.Information($"[BossLoot] 王步驟「{action.Note}」有撿寶點 {lootPoint}:{lootRange} 米內找到 {treasureCofferObjects?.Count ?? 0} 個寶箱"
+                                            + $"(沒有撿寶點時會撿的玩家 50 米內有 {nearPlayer} 個)。");
+                    }
+                    else
+                    {
+                        treasureCofferObjects = GetObjectsByObjectKind(Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Treasure)?.Where(x => BelowDistanceToPlayer(x.Position, 50, 10)).Select(x => x.GameObjectId).ToList();
+                        Svc.Log.Information($"[BossLoot] 王步驟「{action.Note}」玩家 50 米內找到 {treasureCofferObjects?.Count ?? 0} 個寶箱。");
+                    }
+                    int excluded = treasureCofferObjects == null ? 0 : BossLootLogic.ExcludePreFight(treasureCofferObjects, preFightCoffers);
+                    if (excluded > 0)
+                        Svc.Log.Information($"[BossLoot] 只撿王的寶箱:略過王戰開始時就在場的 {excluded} 個寶箱。");
+                }, "Boss-GetTreasureChests");
                 _taskManager.Enqueue(() => BossLoot(treasureCofferObjects, index), "Boss-LootCheck");
             }
         }
@@ -1160,11 +1693,18 @@ namespace AutoDuty.Managers
             if (action != null)
             {
                 string[] v = action.Arguments[0].Split(", ");
-                if (v.Length == 3)
+                // 樣式同 float.Parse(string, provider) 的預設,合法輸入的解析結果不變。
+                const System.Globalization.NumberStyles styles = System.Globalization.NumberStyles.Float | System.Globalization.NumberStyles.AllowThousands;
+                var cul = System.Globalization.CultureInfo.InvariantCulture;
+                if (v.Length != 3
+                    || !float.TryParse(v[0], styles, cul, out var x)
+                    || !float.TryParse(v[1], styles, cul, out var y)
+                    || !float.TryParse(v[2], styles, cul, out var z))
                 {
-                    Vector3 facingPos = new(float.Parse(v[0], System.Globalization.CultureInfo.InvariantCulture), float.Parse(v[1], System.Globalization.CultureInfo.InvariantCulture), float.Parse(v[2], System.Globalization.CultureInfo.InvariantCulture));
-                    Plugin.OverrideCamera.Face(facingPos);
+                    Svc.Log.Warning($"CameraFacing: 參數格式不對（應為 x, y, z），收到「{action.Arguments[0]}」，這一步不轉向。");
+                    return;
                 }
+                Plugin.OverrideCamera.Face(new Vector3(x, y, z));
             }
         }
 
@@ -1217,6 +1757,56 @@ namespace AutoDuty.Managers
                 Svc.Targets.Target = gaius;
         }
 
+        private const int DutySpecificInteractTimeoutMs = 10_000;
+        private const int MaxStepRedo                   = 2;
+        private int _redoIndexer = -1;
+        private int _redoCount;
+
+        /// <summary>
+        /// 互動到指定視窗出現才算按到。逾時就丟掉這一步剩下的任務、從頭重做這一步,
+        /// 同一步最多重做 <see cref="MaxStepRedo"/> 次,之後寫 Information 並照原路徑往下。
+        /// </summary>
+        private unsafe void EnqueueInteractUntilAddon(Func<ulong?> objectId, string addonName, string what)
+        {
+            long? since = null;
+            _taskManager.Enqueue(() =>
+            {
+                since ??= Environment.TickCount64;
+                if (InteractWithObjectUntilAddon(ResolveObject(objectId()), addonName) != null)
+                {
+                    _redoIndexer = -1;
+                    return true;
+                }
+
+                if (Environment.TickCount64 - since.Value < DutySpecificInteractTimeoutMs)
+                    return false;
+
+                RedoStepOrGiveUp($"{what}({DutySpecificInteractTimeoutMs / 1000} 秒內沒等到 {addonName})");
+                return true;
+            }, DutySpecificInteractTimeoutMs + 5_000, $"DutySpecificCode-InteractUntil{addonName}");
+        }
+
+        private void RedoStepOrGiveUp(string what)
+        {
+            if (_redoIndexer != Plugin.Indexer)
+            {
+                _redoIndexer = Plugin.Indexer;
+                _redoCount   = 0;
+            }
+
+            _taskManager.Abort();
+            Plugin.Action = "";
+            if (_redoCount < MaxStepRedo)
+            {
+                _redoCount++;
+                Svc.Log.Information($"[步驟重做] {what}:丟掉這一步剩下的動作,從頭重做第 {Plugin.Indexer} 步(第 {_redoCount}/{MaxStepRedo} 次)。");
+                Plugin.Stage = Stage.Reading_Path;
+                return;
+            }
+
+            _redoIndexer = -1;
+            Svc.Log.Information($"[步驟重做] {what}:第 {Plugin.Indexer} 步已重做 {MaxStepRedo} 次仍沒生效,照原路徑往下。");
+        }
 
         public unsafe void DutySpecificCode(PathAction action)
         {
@@ -1229,7 +1819,9 @@ namespace AutoDuty.Managers
                 case 1044:
                     switch (action.Arguments[0])
                     {
+                        // 先退訂再訂閱:帶離開條件的步驟會重做,重複訂閱之後 "2" 只退得掉一份。
                         case "1":
+                            Plugin.Framework_Update_InDuty -= this.PraeFrameworkUpdateMount;
                             Plugin.Framework_Update_InDuty += this.PraeFrameworkUpdateMount;
                             Interactable(new PathAction { Arguments = ["2012819"] });
                             break;
@@ -1237,6 +1829,7 @@ namespace AutoDuty.Managers
                             Plugin.Framework_Update_InDuty -= this.PraeFrameworkUpdateMount;
                             break;
                         case "3":
+                            Plugin.Framework_Update_InDuty -= this.PraeFrameworkUpdateGaius;
                             Plugin.Framework_Update_InDuty += this.PraeFrameworkUpdateGaius;
                             break;
                     }
@@ -1274,10 +1867,11 @@ namespace AutoDuty.Managers
                             _taskManager.Enqueue(() => Interactable(new PathAction() { Arguments = [GlobalStringStore ?? ""] }), "DutySpecificCode");
                             break;
                         case "3":
-                            _taskManager.Enqueue(() => (objectId = GetObjectIdByDataId(2000216)) != null, "DutySpecificCode");
+                            _taskManager.Enqueue(() => (objectId = GetObjectIdByDataId(SastashaHiddenSwitch)) != null, "DutySpecificCode");
                             _taskManager.Enqueue(() => MovementHelper.Move(ResolveObject(objectId), 0.25f, 2.5f), "DutySpecificCode");
                             _taskManager.DelayNext("DutySpecificCode", 1000);
-                            _taskManager.Enqueue(() => InteractWithObject(ResolveObject(objectId)), "DutySpecificCode");
+                            // 開關在首領戰期間一直可選取,所以另外認首領開戰;開暗門的第二次互動由路徑檔王步驟後的 Interactable 做。
+                            _taskManager.Enqueue(() => Interactable(objectId, SastashaChopperSummoned), "DutySpecificCode");
                             break;
                         default: break;
                     }
@@ -1293,7 +1887,7 @@ namespace AutoDuty.Managers
                             _taskManager.Enqueue(() => InteractWithObject(ResolveObject(objectId)), "DutySpecificCode");
                             if (IsValid)
                             {
-                                _taskManager.Enqueue(() => InteractWithObject(ResolveObject(objectId)), "DutySpecificCode");
+                                EnqueueInteractUntilAddon(() => objectId, "SelectString", "六根山:對 16140 互動後沒出現選單");
                                 _taskManager.Enqueue(() => AddonHelper.ClickSelectString(0));
                             }
                             break;
@@ -1303,7 +1897,7 @@ namespace AutoDuty.Managers
                             _taskManager.DelayNext("DutySpecificCode", 1000);
                             if (IsValid)
                             {
-                                _taskManager.Enqueue(() => InteractWithObject(ResolveObject(objectId)), "DutySpecificCode");
+                                EnqueueInteractUntilAddon(() => objectId, "SelectString", "六根山:對 16140 互動後沒出現選單");
                                 _taskManager.Enqueue(() => AddonHelper.ClickSelectString(1));
                             }
                             break;

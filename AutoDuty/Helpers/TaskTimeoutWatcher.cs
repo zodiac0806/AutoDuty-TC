@@ -23,26 +23,22 @@ namespace AutoDuty.Helpers;
 /// <b>推法為什麼成立</b>:ECommons 的 <c>Tick</c> 一個 tick 只做一件事 —— <c>CurrentTask</c> 是
 /// null 就「取出下一個」(並改寫 <c>AbortAt</c>),不是 null 就「跑它」。取出與完成<b>永遠不會在同一個
 /// tick 發生</b>,所以任兩個任務之間必定隔著至少一個 <c>CurrentTask == null</c> 的 tick。而
-/// <c>AutoDuty.Framework_Update</c> 是在 <c>TaskManager</c> 之<b>後</b>才掛上
-/// <c>Svc.Framework.Update</c>(AutoDuty.cs 建構子:先 <c>TaskManager = new()</c>,後
-/// <c>Svc.Framework.Update += Framework_Update</c>),多播委派照訂閱順序呼叫 ⇒ 我們每一幀看到的
+/// <c>AutoDuty.Framework_Update</c> 是在 <c>TaskManager</c> 之<b>後</b>才掛上 <c>Svc.Framework.Update</c>
+/// (建構子先 <c>TaskManager = new()</c>),多播委派照訂閱順序呼叫 ⇒ 我們每一幀看到的
 /// 都是 ECommons 跑完之後的狀態,那個 null 的空檔一定看得到。
 /// </para>
 /// <para>
-/// ⚠️ <b>已知的不精確,兩個方向都寫在這裡</b>:
-/// <list type="number">
-/// <item>
-/// <b>可能多算一次(單幀競態)</b>:ECommons 是先判 <c>result == true</c> 才判逾時,所以一個任務在
+/// ⚠️ <b>已知的不精確有兩個方向</b>;<b>權威記錄是 log</b>(ECommons 自己那則 Warning 帶任務名),這裡的數字是給使用者掃一眼用的。
+/// </para>
+/// <para>
+/// ① <b>可能多算一次(單幀競態)</b>:ECommons 是先判 <c>result == true</c> 才判逾時,所以一個任務在
 /// 「跨過期限之後的第一次評估」剛好回 true 的話,它算成功、不算逾時,而我們只看得到「期限已過 + 任務
 /// 不見了」⇒ 會多算一次。這個窗口正好是一幀寬,而且要求輪詢剛好落在期限後的那一幀才成功。
-/// </item>
-/// <item>
-/// <b>可能少算(不具名任務)</b>:<c>Enqueue</c> 的 <c>name</c> 預設是 <c>null</c>,
+/// </para>
+/// <para>
+/// ② <b>可能少算(不具名任務)</b>:<c>Enqueue</c> 的 <c>name</c> 預設是 <c>null</c>,
 /// <c>CurrentTaskName</c> 因此可能在任務正在跑的時候就回 null。這種任務我們靠
 /// <c>AbortAt</c> 改寫或 <c>NumQueuedTasks == 0</c> 才收得到尾,晚一幀結算;結算不到就漏掉。
-/// </item>
-/// </list>
-/// ⇒ <b>權威記錄是 log</b>(ECommons 自己那則 Warning 帶任務名),這裡的數字是給使用者掃一眼用的。
 /// </para>
 /// <para>
 /// 📌 執行緒:只在 <c>Svc.Framework.Update</c>(framework 執行緒)上被呼叫,所以這裡的欄位不需要同步。
@@ -171,6 +167,20 @@ internal static class TaskTimeoutWatcher
         Svc.Log.Warning($"[TaskTimeout] 任務「{shownName}」超過時限沒完成{suppressed}。"
                         + $"AbortOnTimeout=false ⇒ 自動化不會停,會直接跳到下一步。"
                         + $"本次執行第 {RunCount} 次、本工作階段第 {SessionCount} 次。"
+                        + $"步驟={CurrentStep()} "
                         + $"Stage={Plugin?.Stage} 動作={Plugin?.Action} 副本={Plugin?.CurrentTerritoryContent?.Name}");
+    }
+
+    /// <summary>逾時當下正在跑的路徑步驟;放在 Stage= 前面,既有的「Stage=… 動作=… 副本=…」讀法不受影響。</summary>
+    /// <remarks>
+    /// 不靠「動作」:PathAction 呼叫動作時就清空,Action 也常被同一步前面的任務清掉。Indexer 要等這一步跑完才前進,
+    /// 而本觀察哨排在 StageAction 之前,所以指的就是逾時那一步。
+    /// </remarks>
+    private static string CurrentStep()
+    {
+        var plugin = Plugin;
+        if (plugin?.Actions is not { } actions || plugin.Indexer < 0 || plugin.Indexer >= actions.Count || actions[plugin.Indexer] is not { } step)
+            return "(不在路徑步驟中)";
+        return $"第 {plugin.Indexer} 步 {step.ToCustomString()}";
     }
 }

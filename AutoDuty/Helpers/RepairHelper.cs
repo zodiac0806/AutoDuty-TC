@@ -23,14 +23,7 @@ namespace AutoDuty.Helpers
             base.Stop();
             _seenAddon           =  false;
 
-            // AgentModule.Instance()(手寫取得子)與 GetAgentByInternalId()(原生 MemberFunction)
-            // 兩層都可能回 null,原本整條裸解參考。取不到就跳過隱藏修理代理人 ——
-            // base.Stop() 已經先跑完,收尾不受影響。
-            AgentModule* agentModule = AgentModule.Instance();
-            if (agentModule == null)
-                return;
-
-            AgentInterface* agentRepair = agentModule->GetAgentByInternalId(AgentId.Repair);
+            AgentInterface* agentRepair = AddonHelper.GetAgent(AgentId.Repair);
             if (agentRepair != null)
                 agentRepair->Hide();
         }

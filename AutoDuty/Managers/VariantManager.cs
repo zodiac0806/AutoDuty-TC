@@ -28,18 +28,10 @@ namespace AutoDuty.Managers
             _taskManager.Enqueue(() => GenericHelpers.TryGetAddonByName("VVDFinder", out addon), "RegisterVariantDuty");
             _taskManager.Enqueue(() => { if (addon == null) OpenVVD(); }, "RegisterVariantDuty");
             _taskManager.Enqueue(() => GenericHelpers.TryGetAddonByName("VVDFinder", out addon) && GenericHelpers.IsAddonReady(addon), "RegisterVariantDuty");
-            // VVDFinder 這兩發同樣不沿用上一步抓到的指標(中間還隔了 500 毫秒的 DelayNext),
-            // 每一步自己重新取窗、自己驗就緒。
-            // 🔴 這四發 callback 原本都是 Enqueue(Action)。ECommons LegacyTaskManager 的 Action 多載
-            //    一律包成「{ task(); return true; }」(TaskManager@Enqueue.cs:63)⇒ AddonPressGuard 擋下時
-            //    回的 false 被吞掉,這一步照樣算「做完」。這條路徑不像 SquadronManager 後面有 int.MaxValue
-            //    的下游等待,所以不會卡死 —— 但外層 AutoDuty.Queue()(AutoDuty.cs:1362-1363)那兩道等待
-            //    一道都攔不住:「Queue-WaitNotValid」用預設 10 秒逾時且 AbortOnTimeout=false(逾時放行,
-            //    而且 TimeoutSilently=true 只寫 Verbose ⇒ 使用者的 LogLevel 1 恰好只濾掉 Verbose,完全看不到),
-            //    「Queue-WaitValid」等的是「玩家有效」—— 按鈕沒送出去時玩家本來就有效 ⇒ 立刻通過。
-            //    ⇒ 靜默誤判成「已經排隊完成」繼續往下跑,而玩家還站在 VVDFinder 前面。
-            //    改成回傳 TryFireCallBack 的結果(綁 Func<bool?> 多載):擋下就回 false、下一幀再來;
-            //    守衛最多擋 AddonPressGuard.DefaultEscapeFrames(90 幀),遠早於這一步的 10 秒逾時。
+            // VVDFinder 這兩發同樣不沿用上一步抓到的指標(中間還隔了 500 毫秒的 DelayNext),每一步自己重新取窗、自己驗就緒。
+            // 🔴 這四發 callback 都要回傳 TryFireCallBack 的結果(綁 Func<bool?> 多載),不可以用 Enqueue(Action):Action 多載一律算「做完」,
+            //    AddonPressGuard 擋下時的 false 被吞掉 ⇒ 外層 AutoDuty.Queue() 的等待攔不住,靜默誤判成「已經排隊完成」而玩家還站在 VVDFinder 前面。
+            //    擋下就回 false、下一幀再來;守衛最多擋 AddonPressGuard.DefaultEscapeFrames(90 幀),遠早於這一步的 10 秒逾時。
             //    🔴 回 false 不可能變成回 null —— null 才會讓 TaskManager.Abort() 清掉整條佇列。
             _taskManager.Enqueue(() =>
                                  {
@@ -81,20 +73,12 @@ namespace AutoDuty.Managers
                                  }, "RegisterVariantDuty-ConfirmDuty");
         }
 
-        // AgentModule.Instance() 是手寫取得子(`uiModule == null ? null : uiModule->GetAgentModule()`),
-        // GetAgentByInternalId() 是原生 MemberFunction、代理人尚未建立時同樣回 null ——
-        // 原本整條裸解參考。兩層都判空;取不到就不開窗,佇列裡等待 VVDFinder 的那一步會繼續等。
+        // 取不到就不開窗,佇列裡等待 VVDFinder 的那一步會繼續等。
         private unsafe void OpenVVD()
         {
-            AgentModule* agentModule = AgentModule.Instance();
-            if (agentModule == null)
-                return;
-
-            AgentInterface* agentVVDFinder = agentModule->GetAgentByInternalId(AgentId.VVDFinder);
-            if (agentVVDFinder == null)
-                return;
-
-            agentVVDFinder->Show();
+            AgentInterface* agentVVDFinder = AddonHelper.GetAgent(AgentId.VVDFinder);
+            if (agentVVDFinder != null)
+                agentVVDFinder->Show();
         }
     }
 }

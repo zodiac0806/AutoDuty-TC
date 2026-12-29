@@ -53,6 +53,7 @@ namespace AutoDuty.Windows
         private static          bool                     _duplicateItem      = false;
         private static          int                      _duplicateItemIndex = -1;
         private static          ActionTag                _actionTag;
+        private static          PathActionFlags          _actionFlags;
         private static readonly ActionTag[]              _actionTags           = [ActionTag.None, ActionTag.Synced, ActionTag.Unsynced, ActionTag.W2W, ActionTag.Treasure];
         public static readonly  JsonSerializerOptions    jsonSerializerOptions = new() { WriteIndented = true, IgnoreReadOnlyProperties = true, IncludeFields = true, PropertyNameCaseInsensitive = true };
 
@@ -111,18 +112,21 @@ namespace AutoDuty.Windows
                 Plugin.Actions.Add(new PathAction { Name = "MoveTo", Position = Player.Position });
             }
             ImGui.SameLine(0, 5);
-            ImGuiComponents.HelpMarker("Adds a MoveTo step to the path, AutoDuty will Move to the specified position".Loc());
+            ImGuiHelper.HelpMarkerAllowWhenDisabled("Adds a MoveTo step to the path, AutoDuty will Move to the specified position".Loc());
             if (ImGuiEx.ButtonWrapped("Add Action".Loc()))
             {
                 if (_showAddActionUI)
                     ClearAll();
                 ImGui.OpenPopup("AddActionPopup");
             }
-            ImGuiComponents.HelpMarker("Opens the Add Action popup menu to add action steps to the path".Loc());
+            ImGuiHelper.HelpMarkerAllowWhenDisabled("Opens the Add Action popup menu to add action steps to the path".Loc());
             if (ImGui.BeginPopup("AddActionPopup"))
             {
                 if (ActionsList == null)
+                {
+                    ImGui.EndPopup();
                     return;
+                }
 
                 foreach (var item in ActionsList)
                 {
@@ -138,6 +142,7 @@ namespace AutoDuty.Windows
                         _comment = item.Item1.Equals("<-- Comment -->", StringComparison.InvariantCultureIgnoreCase);
                         _position = Player.Available ? Player.Position : Vector3.Zero;
                         _actionTag = ActionTag.None;
+                        _actionFlags = PathActionFlags.None;
                         switch (item.Item1)
                         {
                             case "<-- Comment -->":
@@ -171,7 +176,7 @@ namespace AutoDuty.Windows
                         _action = new() { Name = _actionText, Position = _position, Arguments = _arguments, Note = _note, Tag = _actionTag };
                         _showAddActionUI = true;
                     }
-                    ImGuiComponents.HelpMarker(item.Item3.Loc());
+                    ImGuiHelper.HelpMarkerAllowWhenDisabled(item.Item3.Loc());
                 }
                 ImGui.EndPopup();
             }
@@ -193,7 +198,7 @@ namespace AutoDuty.Windows
                 Plugin.Actions.Clear();
                 ClearAll();
             }
-            ImGuiComponents.HelpMarker("Clears the entire path, NOTE: there is no confirmation".Loc());
+            ImGuiHelper.HelpMarkerAllowWhenDisabled("Clears the entire path, NOTE: there is no confirmation".Loc());
             ImGui.SameLine(0, 5);
             if (ImGuiEx.ButtonWrapped("Save Path".Loc()))
             {
@@ -231,14 +236,11 @@ namespace AutoDuty.Windows
                     pathFile.Actions = [.. Plugin.Actions];
                     string json = JsonSerializer.Serialize(pathFile, jsonSerializerOptions);
 
-                    // 原子寫入。舊寫法直接覆寫目標檔,寫到一半崩潰/斷電就留下被截斷的 path json,
-                    // 而載入端只會把它判成 invalid ⇒ 使用者的路徑「消失」而且沒有任何備份。
+                    // 原子寫入:直接覆寫目標檔的話,寫到一半崩潰/斷電就留下被截斷的 path json(載入端判成 invalid ⇒ 路徑「消失」)。
                     // 先寫同目錄的暫存檔 → 讀回來逐字驗過 → File.Move(overwrite) 換上去。
-                    // 🔴 暫存檔必須與目標同一個磁碟機(這裡刻意用同一個目錄):跨磁碟機的
-                    //    File.Move 在 Windows 會失敗。
+                    // 🔴 暫存檔必須與目標同一個磁碟機(這裡刻意用同一個目錄):跨磁碟機的 File.Move 在 Windows 會失敗。
                     // ⚠️ 副檔名刻意不是 .json:FileHelper 的 FileSystemWatcher 與目錄列舉都用
                     //    "*.json" 過濾,.tmp 不會被當成路徑檔載入,也不會觸發重建。
-                    // 想法來源:okaminico/AutoDuty@ce554064(該版只有「寫暫存 + Move」,沒有寫回驗證)。
                     string tempPath = Plugin.PathFile + ".tmp";
                     File.WriteAllText(tempPath, json);
 
@@ -258,14 +260,14 @@ namespace AutoDuty.Windows
                     //throw;
                 }
             }
-            ImGuiComponents.HelpMarker("Saves the path to the path file specified or the default".Loc());
+            ImGuiHelper.HelpMarkerAllowWhenDisabled("Saves the path to the path file specified or the default".Loc());
             ImGui.SameLine(0, 5);
             if (ImGuiEx.ButtonWrapped("Load Path".Loc()))
             {
                 Plugin.LoadPath();
                 ClearAll();
             }
-            ImGuiComponents.HelpMarker("Loads the path".Loc());
+            ImGuiHelper.HelpMarkerAllowWhenDisabled("Loads the path".Loc());
             ImGui.SameLine(0, 5);
             using (ImRaii.Disabled(Plugin.PathFile.IsNullOrEmpty()))
             {
@@ -425,17 +427,16 @@ namespace AutoDuty.Windows
 
             if (_action != null && !_comment)
             {
-                // _action 在「修改既有步驟」時就是清單裡那個物件,所以直接改它的旗標即可;
-                // 新增步驟時 _action 是 DrawAddActionUIPopup 之前就建好的實例,同樣有效。
-                bool noPartyCoherency = _action.Flags.HasFlag(PathActionFlags.NoPartyCoherency);
+                // 和其他欄位一樣先暫存、按「新增／修改」才寫回:修改既有步驟時 _action 就是清單裡那個物件,直接改會在關掉視窗不存時也生效。
+                bool noPartyCoherency = _actionFlags.HasFlag(PathActionFlags.NoPartyCoherency);
                 if (ImGui.Checkbox("Disable Party Coherency".Loc(), ref noPartyCoherency))
                 {
                     if (noPartyCoherency)
-                        _action.Flags |= PathActionFlags.NoPartyCoherency;
+                        _actionFlags |= PathActionFlags.NoPartyCoherency;
                     else
-                        _action.Flags &= ~PathActionFlags.NoPartyCoherency;
+                        _actionFlags &= ~PathActionFlags.NoPartyCoherency;
                 }
-                ImGuiComponents.HelpMarker("This step will not ask BossMod AI to stay close to the tank.".Loc());
+                ImGuiHelper.HelpMarkerAllowWhenDisabled("This step will not ask BossMod AI to stay close to the tank.".Loc());
             }
         }
 
@@ -482,6 +483,7 @@ namespace AutoDuty.Windows
                                 _addActionButton   = "Modify".Loc();
                                 _action            = item.Value;
                                 _actionTag         = item.Value.Tag;
+                                _actionFlags       = item.Value.Flags;
                             }
                         }
 
@@ -512,11 +514,7 @@ namespace AutoDuty.Windows
                             }
                         }
 
-                        item.Value.GetCustomText(item.Index).ForEach(x =>
-                                                                     {
-                                                                         ImGui.SameLine(0, 0);
-                                                                         ImGui.TextColored(x.color, x.text);
-                                                                     });
+                        item.Value.DrawCustomTextSegments(item.Index, false);
                         ImGui.PopStyleColor();
                     }
 
@@ -541,8 +539,10 @@ namespace AutoDuty.Windows
 
                     if (_duplicateItem)
                     {
-                        Plugin.Actions.Insert(_duplicateItemIndex, Plugin.Actions[_duplicateItemIndex.JSONClone()]);
+                        // 先清旗標：複製擲例外時不會每幀重擲。插入的必須是獨立物件，否則改一列兩列一起變。
                         _duplicateItem = false;
+                        if ((uint)_duplicateItemIndex < (uint)Plugin.Actions.Count)
+                            Plugin.Actions.Insert(_duplicateItemIndex, Plugin.Actions[_duplicateItemIndex].DeepClone(jsonSerializerOptions));
                     }
                 }
                 else
@@ -573,6 +573,7 @@ namespace AutoDuty.Windows
             _action = null;
             _comment = false;
             _actionTag = ActionTag.None;
+            _actionFlags = PathActionFlags.None;
         }
 
         private static void AddAction()
@@ -582,6 +583,7 @@ namespace AutoDuty.Windows
             _action.Name = _actionText;
             _action.Arguments = [.. _arguments];
             _action.Tag = _actionTag;
+            _action.Flags = _actionFlags;
             _action.Position = !_comment ? _position : Vector3.Zero;
             _action.Note = _comment && !_note.StartsWith("<--") && !_note.EndsWith("-->") ? $"<-- {_note} -->" : _note;
             if (_buildListSelected == -1)
@@ -595,9 +597,12 @@ namespace AutoDuty.Windows
             ClearAll();
         }
 
+        /// <summary>這一幀 <see cref="DrawHelper"/> 會不會畫東西（新增步驟的彈窗開著、而且已經有位置）。</summary>
+        internal static bool DrawHelperWanted => _showAddActionUI && _position.LengthSquared() > 0.1f;
+
         public static void DrawHelper(PctDrawList drawList)
         {
-            if (_showAddActionUI && _position.LengthSquared() > 0.1f)
+            if (DrawHelperWanted)
             {
                 drawList.AddCircle(_position, 1.25f, 0xFFFFFFFF, thickness: 2);
                 drawList.AddText(_position + Vector3.UnitZ * 1.1f, 0xFFFFFFFF, "+Z", 5f);

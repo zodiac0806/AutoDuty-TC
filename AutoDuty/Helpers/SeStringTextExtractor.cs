@@ -22,7 +22,6 @@ namespace AutoDuty.Helpers
     /// 📌 <b>收哪些</b>:<see cref="TextPayload"/> 取其文字;<see cref="SeHyphenPayload"/> 產出
     /// 它自己的 <c>Text</c>(U+2013 EN DASH)。其餘 payload(斜體開關 <c>02 1A …</c>、圖示、顏色、
     /// 自動翻譯…)一律不產出字元。
-    /// 這與 QueueHelper 原本那條 <c>Replace</c> 鏈對「純文字／斜體開關／SeHyphen」的結果逐字相同。
     /// </para>
     /// <para>
     /// ⚠️ 這不是 <c>SeString.TextValue</c>:那支會連 <c>NewLinePayload</c> 與
@@ -48,15 +47,12 @@ namespace AutoDuty.Helpers
         /// Lumina 的 <c>ReadOnlySeStringSpan.ExtractText()</c> 渲染成 <b>U+002D HYPHEN-MINUS</b>、
         /// Dalamud 的 <see cref="SeHyphenPayload"/><c>.Text</c> 是 <b>U+2013 EN DASH</b>、
         /// ECommons 的 <c>GetText()</c> 則<b>整個丟掉</b>。
-        /// ⇒ 拿錯基準去比「烏爾達哈 - 納爾階」這種名字會<b>恆假</b>,
-        /// 而且失敗形式是「找不到、回 0」不是報錯。
+        /// ⇒ 拿錯基準去比「烏爾達哈 - 納爾階」這種名字會<b>恆假</b>,而且失敗形式是「找不到、回 0」不是報錯。
         /// </para>
         /// <para>
         /// 📌 <b>作法</b>:把 Dalamud 解析好的 payload 重新 <c>Encode()</c> 回位元組,
         /// 再交給 Lumina 自己的解析器 —— 這樣不必複製 Lumina 對 NewLine／NonBreakingSpace／
         /// Hyphen／SoftHyphen 的規則,將來它改了也自動跟上。
-        /// (離線實測五種輸入:純文字／連字符／斜體開關／NonBreakingSpace／SoftHyphen,
-        /// <c>Encode()</c> 的位元組都與原始位元組逐字相同,輸出也與 Lumina 端逐字相同。)
         /// </para>
         /// </remarks>
         internal static string ExtractLuminaText(SeString? seString)

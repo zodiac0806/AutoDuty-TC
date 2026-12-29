@@ -33,8 +33,16 @@ UTF-8 無 BOM、LF、`indent=4`、`ensure_ascii=True`（日文檔名寫成 \\uXX
 
 用法
 ----
-    python .github/scripts/generate_md5s.py            # 重寫清單
-    python .github/scripts/generate_md5s.py --check    # 只檢查，過期就 exit 1
+    python .github/scripts/generate_md5s.py                  # 重寫清單
+    python .github/scripts/generate_md5s.py --check          # 只檢查，過期就 exit 1
+    python .github/scripts/generate_md5s.py --from-history   # 另從 git 歷史補齊已刪清單（要完整歷史）
+
+已刪清單 AutoDuty/Resources/removed_paths.json
+----------------------------------------------
+* repo 曾派送、現已刪的路徑檔名；Patcher 據此刪使用者本機舊檔（改過的也刪，DoNotUpdatePathFiles 除外）。
+* 與 md5s.json 同來源，重算時一起更新：上一版有、這一版沒有的加入；現行檔名（不分大小寫）剔除，
+  否則 Windows 上會刪到現行檔。只加不減 ⇒ CI 淺層 checkout 也能維護；--from-history 只在補齊時本機跑。
+* 格式同 md5s.json。
 """
 import hashlib
 import json
@@ -51,6 +59,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 PATHS_PREFIX = "AutoDuty/Paths"
 MD5_JSON = os.path.join(REPO, "AutoDuty", "Resources", "md5s.json")
+REMOVED_JSON = os.path.join(REPO, "AutoDuty", "Resources", "removed_paths.json")
 TAB = chr(9)
 NL = chr(10)
 
@@ -151,18 +160,77 @@ def main():
     print("  移除 %d %s" % (len(removed), removed[:8]))
     print("  雜湊變更 %d %s" % (len(changed), changed[:8]))
 
-    if blob == old_raw:
+    removed_old_raw = load_removed_raw()
+    if removed_old_raw is None:
+        return 2
+    removed_names = set(json.loads(removed_old_raw.decode("utf-8"))) if removed_old_raw else set()
+    removed_names |= set(removed)
+    if "--from-history" in sys.argv[1:]:
+        removed_names |= history_names()
+    current_folded = {name.lower() for name in mapping}
+    removed_blob = render_removed(n for n in removed_names if n.lower() not in current_folded)
+    removed_count = len(json.loads(removed_blob.decode("utf-8")))
+    print("已刪清單 %d 筆（原有 %d 筆）" % (removed_count, len(json.loads(removed_old_raw.decode("utf-8"))) if removed_old_raw else 0))
+
+    md5_stale = blob != old_raw
+    removed_stale = removed_blob != removed_old_raw
+    if not md5_stale and not removed_stale:
         print("清單已是最新，不動檔案。")
         return 0
     if check_only:
-        print("[fail] 清單與 AutoDuty/Paths 不同步（--check 模式不寫檔）")
+        print("[fail] 清單與 AutoDuty/Paths 不同步（--check 模式不寫檔）：md5s %s、已刪清單 %s"
+              % ("過期" if md5_stale else "最新", "過期" if removed_stale else "最新"))
         return 1
 
-    tmp = MD5_JSON + ".tmp"
-    open(tmp, "wb").write(blob)
-    os.replace(tmp, MD5_JSON)
-    print("已重寫 %s（%d bytes）" % (MD5_JSON, len(blob)))
+    for path, data, stale in ((MD5_JSON, blob, md5_stale), (REMOVED_JSON, removed_blob, removed_stale)):
+        if not stale:
+            continue
+        tmp = path + ".tmp"
+        open(tmp, "wb").write(data)
+        os.replace(tmp, path)
+        print("已重寫 %s（%d bytes）" % (path, len(data)))
     return 0
+
+
+def render_removed(names):
+    return json.dumps(sorted(set(names)), indent=4).encode("utf-8")
+
+
+def load_removed_raw():
+    """已刪清單的現檔位元組；不存在回 b""，格式假設不符回 None（理由同 calibrate）。"""
+    if not os.path.exists(REMOVED_JSON):
+        print("[warn] 已刪清單不存在，從空清單開始（建議本機跑一次 --from-history）")
+        return b""
+    raw = open(REMOVED_JSON, "rb").read()
+    try:
+        existing = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        print("[calib] 已刪清單不是合法 UTF-8 JSON：%s" % exc)
+        return None
+    if not isinstance(existing, list) or render_removed(existing) != raw:
+        print("[calib] 已刪清單零修改往返不是位元組同一 —— 格式與本腳本的假設不符。")
+        return None
+    return raw
+
+
+def history_names():
+    """git 歷史裡出現過、直接放在 AutoDuty/Paths/ 底下的 *.json 檔名。"""
+    if git("rev-parse", "--is-shallow-repository").stdout.strip() == b"true":
+        raise SystemExit("--from-history 需要完整歷史，這是淺層 clone（先 git fetch --unshallow）")
+    out = git("-c", "core.quotepath=false", "log", "--format=", "--name-only",
+              "--no-renames", "--", PATHS_PREFIX).stdout.decode("utf-8")
+    names = set()
+    for line in out.split(NL):
+        line = line.strip()
+        if not line.startswith(PATHS_PREFIX + "/"):
+            continue
+        rest = line[len(PATHS_PREFIX) + 1:]
+        if "/" not in rest and rest.endswith(".json"):
+            names.add(rest)
+    if not names:
+        raise SystemExit("git 歷史裡找不到任何路徑檔名 —— 查詢本身可能錯了，不寫檔")
+    print("[history] 歷史上出現過的路徑檔名 %d 個" % len(names))
+    return names
 
 
 if __name__ == "__main__":

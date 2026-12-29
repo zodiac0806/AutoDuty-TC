@@ -14,10 +14,6 @@ namespace AutoDuty;
 /// —— 結果就是「功能完全不動、log 一行都沒有」。
 /// </para>
 /// <para>
-/// 實例：ICE 呼叫 AutoHook.SwapBaitById，但台服的 AutoHook 版本較舊、根本沒註冊這個 IPC，
-/// 症狀只是「餌永遠裝不上」，查了三輪才找到。
-/// </para>
-/// <para>
 /// ⚠️ ECommons 是逐 repo vendored 的，每個外掛都編出自己的一份 ECommons.dll，
 /// <see cref="EzIPC.OnSafeInvocationException"/> 是**那一份 DLL 裡的靜態事件**。
 /// 所以每個外掛都必須自己訂閱一次，別的外掛訂閱不算數。
@@ -86,13 +82,9 @@ internal static class EzIpcFailureLog
         // 反而破壞 SafeWrapper「絕不丟例外」的保證 —— 所以整段包起來。
         try
         {
-            // Dalamud 的 IpcNotReadyError 訊息長這樣：
-            //   "IPC method <Prefix>.<Method> was not registered yet"
-            // 也就是訊息本身就指認得出是「對方哪個外掛的哪個 IPC 方法」；
-            // 而 Svc.Log 是外掛自己的 IPluginLog，Dalamud 會自動冠上呼叫端外掛名。
-            //
-            // 拿這則訊息當節流鍵：不同的 IPC 失敗不會互相蓋掉，
-            // 而每一種失敗的**第一次一定會印出來**。
+            // Dalamud 的 IpcNotReadyError 訊息("IPC method <Prefix>.<Method> was not registered yet")本身就指認得出
+            // 是「對方哪個外掛的哪個 IPC 方法」;而 Svc.Log 是外掛自己的 IPluginLog,Dalamud 會自動冠上呼叫端外掛名。
+            // 拿這則訊息當節流鍵：不同的 IPC 失敗不會互相蓋掉，而每一種失敗的**第一次一定會印出來**。
             var detail = $"{e.GetType().Name}: {e.Message}";
             var now = Environment.TickCount64;
             bool firstForThisDetail;
@@ -111,7 +103,7 @@ internal static class EzIpcFailureLog
             // 所以同一個端點只有第一則走 Information,之後降 Verbose;其他例外型別維持原樣 ——
             // 型別不符、提供端自己擲的例外才是這張觀測網的價值。
             var message =
-                $"[EzIPC] 跨外掛 IPC 呼叫失敗，例外已被 SafeWrapper 吞掉並回傳 default 值：{detail}";
+                $"[EzIPC] 跨插件 IPC 呼叫失敗，例外已被 SafeWrapper 吞掉並回傳 default 值：{detail}";
             if(!firstForThisDetail && e is IpcNotReadyError)
                 global::ECommons.DalamudServices.Svc.Log.Verbose(message);
             else

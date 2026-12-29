@@ -4,6 +4,7 @@ using ECommons.Automation.UIInput;
 using ECommons.DalamudServices;
 using ECommons.Throttlers;
 using ECommons.UIHelpers.AddonMasterImplementations;
+using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using System;
 
@@ -13,23 +14,24 @@ namespace AutoDuty.Helpers
     {
         internal static bool SeenAddon = false;
 
+        /// <summary>取得原生代理人；UIModule 或代理人還沒建立時回 null，呼叫端判一次即可。</summary>
+        internal static AgentInterface* GetAgent(AgentId id)
+        {
+            AgentModule* agentModule = AgentModule.Instance();
+            return agentModule == null ? null : agentModule->GetAgentByInternalId(id);
+        }
+
         /// <inheritdoc cref="TryFireCallBack"/>
         /// <remarks>
-        /// ⚠️ 這一支<b>刻意維持 void</b>:大量呼叫點寫成
-        /// <c>_taskManager.Enqueue(() =&gt; AddonHelper.FireCallBack(...))</c>,
-        /// 改成回 <c>bool</c> 會讓那些 lambda 從 <c>Action</c> 重載改綁到
-        /// <c>Func&lt;bool&gt;</c> 重載,任務語意會從「做一次」靜默變成「做到回 true 為止」。
+        /// ⚠️ 這一支<b>刻意維持 void</b>:寫成
+        /// <c>_taskManager.Enqueue(() =&gt; AddonHelper.FireCallBack(...))</c> 的呼叫點,
+        /// 改成回 <c>bool</c> 會讓那個 lambda 從 <c>Action</c> 重載改綁到
+        /// <c>Func&lt;bool?&gt;</c> 重載,任務語意會從「做一次」靜默變成「做到回 true 為止」。
         /// 需要知道有沒有真的送出去的呼叫端請改用 <see cref="TryFireCallBack"/>。
         /// <para>
-        /// 📌 2026-09-03 更新:上面說的那些 <c>Enqueue</c> 呼叫點<b>已經一個都不剩</b> ——
-        /// SquadronManager 三處與 VariantManager 四處都改成 statement lambda 回傳
-        /// <see cref="TryFireCallBack"/> 的結果(那種寫法綁的必然是
-        /// <c>Enqueue(Func&lt;bool?&gt;, string)</c>,編譯期就定死)。
-        /// ⚠️ <b>但這不代表現在可以放心改簽章</b>:實測(2026-09-03,net9 編譯器,
-        /// 對照 ECommons 兩個 <c>(lambda, string)</c> 多載)<c>() =&gt; 回 void 的方法()</c> 綁
-        /// <c>Action</c>、<c>() =&gt; 回 bool 的方法()</c> 綁 <c>Func&lt;bool?&gt;</c> ——
+        /// 📌 目前這種 <c>Enqueue</c> 呼叫點一個都不剩,<b>但這不代表可以放心改簽章</b>:
         /// 只要日後再寫出一個 <c>Enqueue(() =&gt; FireCallBack(...))</c>,同一個陷阱就回來了。
-        /// 要動這支的簽章之前<b>自己重新枚舉一次呼叫點</b>,不要採信這段話裡的數量。
+        /// 要動這支的簽章之前<b>自己重新枚舉一次呼叫點</b>。
         /// </para>
         /// </remarks>
         internal static unsafe void FireCallBack(AtkUnitBase* addon, bool boolValue, params object[] args)
@@ -156,7 +158,7 @@ namespace AutoDuty.Helpers
         }
 
         /// <remarks>
-        /// ⚠️ 上面那道 <c>EzThrottler.Throttle("ClickSelectYesno", 500)</c> <b>不是</b>防護:
+        /// ⚠️ 方法開頭那道 <c>EzThrottler.Throttle("ClickSelectYesno", 500)</c> <b>不是</b>防護:
         /// 第一次呼叫必定放行,而且它記的是時刻不是「這扇窗按過了」;
         /// 更何況 <c>ExitDutyHelper</c>、<c>VariantManager</c>、<c>MultiboxUtility</c> 都用<b>別的</b>
         /// 路徑按同一扇 SelectYesno,各自的節流 key 互相看不見。
@@ -235,7 +237,7 @@ namespace AutoDuty.Helpers
         /// <remarks>
         /// 📌 <c>Talk</c> 用<b>多次互動窗的短逃生口</b>(<see cref="AddonPressGuard.RoutineRePressEscapeFrames"/>,15 幀):
         /// 對話是一頁一頁推的,那扇窗整段都不會關也不會重建,所以輪詢與生命週期兩條解除點都不會觸發,
-        /// 只能靠逃生口放行下一頁(走逃生口是常態,守衛那邊寫 Debug)。推對話的節奏仍由上面那道 500 毫秒節流決定,
+        /// 只能靠逃生口放行下一頁(走逃生口是常態,守衛那邊寫 Debug)。推對話的節奏仍由方法開頭那道 500 毫秒節流決定,
         /// 15 幀仍大於「關閉中的那幾幀」—— 推到最後一頁把窗關掉的那個危險窗口照樣擋得住。
         /// </remarks>
         internal static bool ClickTalk()

@@ -21,7 +21,7 @@ namespace AutoDuty.Helpers
 
         // MainWindow.Draw() 每一幀都會問這個值，而實際的判斷要做阻塞式網路 I/O
         // （抓 raw.githubusercontent.com，逾時 10 秒）加讀設定檔，絕對不能跑在繪製（主）執行緒上。
-        // 改成只在背景啟動一次檢查，結果回來之前一律回報「不是 staging」。
+        // 所以只在背景啟動一次檢查，結果回來之前一律回報「不是 staging」。
         public static bool IsOnStaging()
         {
             if(Plugin.isDev)

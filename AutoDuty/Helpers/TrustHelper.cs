@@ -23,7 +23,7 @@ namespace AutoDuty.Helpers
             if (addon == null)
                 return 0;
 
-            // 🔴 與 ExtractHelper 同一類缺陷:四層鏈式裸讀 + 兩次沒有上界檢查的 NodeList 索引。
+            // 🔴 與 ExtractHelper 同一類:逐層判空,NodeList 索引前先驗上界。
             // NodeList 是裸指標陣列,超界讀到的是相鄰記憶體而不是例外;GetComponentNodeById
             // 找不到節點就回 null。讀不到一律回 0,與上面 addon == null 的既有退路一致 ——
             // SetLevel(0) 不會通過 level >= LevelInit-1,所以等級維持「未設定」而不是被寫成 0。
@@ -282,16 +282,9 @@ namespace AutoDuty.Helpers
         {
             if (forceHide || (_getLevelsContent?.TrustMembers.TrueForAll(tm => tm.LevelIsSet || !tm.Available) ?? false))
             {
-                // AgentModule.Instance()(手寫取得子)與 GetAgentByInternalId()(原生 MemberFunction)
-                // 兩層都可能回 null,原本整條裸解參考。取不到就跳過隱藏「復刻迷宮挑戰」代理人,
-                // 底下解除 Framework.Update、歸零狀態等收尾照常執行。
-                AgentModule* agentModule = AgentModule.Instance();
-                if (agentModule != null)
-                {
-                    AgentInterface* agentDawn = agentModule->GetAgentByInternalId(AgentId.Dawn);
-                    if (agentDawn != null)
-                        agentDawn->Hide();
-                }
+                AgentInterface* agentDawn = AddonHelper.GetAgent(AgentId.Dawn);
+                if (agentDawn != null)
+                    agentDawn->Hide();
             }
             Svc.Framework.Update -= GetLevelsUpdate;
             State = ActionState.None; 
@@ -305,9 +298,8 @@ namespace AutoDuty.Helpers
         private static Content? _getLevelsContent = null;
         internal static unsafe void GetLevelsUpdate(IFramework framework)
         {
-            // AgentHUD.Instance() 是產生器產出的取得子
-            // (`agentModule == null ? null : (AgentHUD*)agentModule->GetAgentByInternalId(AgentId.Hud)`),
-            // UIModule/代理人尚未建立時會回 null,原本無條件解參考。取不到就與「內容為空」同樣處理:停掉這輪。
+            // AgentHUD.Instance() 是產生器產出的取得子,UIModule/代理人尚未建立時會回 null。
+            // 取不到就與「內容為空」同樣處理:停掉這輪。
             AgentHUD* agentHud = AgentHUD.Instance();
             if (_getLevelsContent == null || Plugin.InDungeon || agentHud == null || !agentHud->IsMainCommandEnabled(82))
                 Stop();
@@ -319,9 +311,8 @@ namespace AutoDuty.Helpers
                 if (EzThrottler.Throttle("OpenDawn", 5000))
                 {
                     Svc.Log.Debug("TrustHelper - Opening Dawn");
-                    // 同上,兩層都判空;取不到就本次不開窗,下次節流放行(5 秒)時再試。
-                    AgentModule* openAgentModule = AgentModule.Instance();
-                    AgentInterface* openAgentDawn = openAgentModule == null ? null : openAgentModule->GetAgentByInternalId(AgentId.Dawn);
+                    // 取不到就本次不開窗,下次節流放行(5 秒)時再試。
+                    AgentInterface* openAgentDawn = AddonHelper.GetAgent(AgentId.Dawn);
                     if (openAgentDawn != null)
                         openAgentDawn->Show();
                 }

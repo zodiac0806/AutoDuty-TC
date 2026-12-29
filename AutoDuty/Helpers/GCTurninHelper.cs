@@ -26,7 +26,7 @@ namespace AutoDuty.Helpers
                 Svc.Log.Info("GC Turnin Requires AutoRetainer plugin. Get @ https://raw.githubusercontent.com/ffxiv-tc-port/DalamudPluginsTC/main/repo.json");
             else
             {
-                // 使用者跑 LogLevel 1：Debug 收得到但單檔動輒數十萬行會被淹沒 ⇒ 寫 Information。
+                // 要使用者回報的診斷:寫 Information。
                 // 這是「接下來會自動移動角色，而且 AutoRetainer 會先花掉軍票」的唯一事前告知。
                 Svc.Log.Information("[GCTurninHelper] 前往大國防聯軍駐地執行籌備稀有品繳交，由 AutoRetainer 接手。注意：AutoRetainer 會先找補給負責人，把軍票拿去購買探險幣，之後才開始繳交；要保留軍票請在 AutoRetainer 的兌換計畫設定 Seals to keep。不會切換角色。");
                 base.Start();
@@ -44,7 +44,7 @@ namespace AutoDuty.Helpers
 
         private IGameObject? _personnelOfficerGameObject => ObjectHelper.GetObjectByDataId(_personnelOfficerDataId);
         private static uint _personnelOfficerDataId => PlayerHelper.GetGrandCompany() == 1 ? 1002388u : (PlayerHelper.GetGrandCompany() == 2 ? 1002394u : 1002391u);
-        private static uint _aetheryteTicketId = PlayerHelper.GetGrandCompany() == 1 ? 21069u : (PlayerHelper.GetGrandCompany() == 2 ? 21070u : 21071u);
+        private static uint _aetheryteTicketId => PlayerHelper.GetGrandCompany() == 1 ? 21069u : (PlayerHelper.GetGrandCompany() == 2 ? 21070u : 21071u);
         private bool _turninStarted = false;
 
         protected override unsafe void HelperStopUpdate(IFramework framework)
@@ -95,7 +95,7 @@ namespace AutoDuty.Helpers
             if (GotoHelper.State != ActionState.Running && Svc.ClientState.TerritoryType != PlayerHelper.GetGrandCompanyTerritoryType(PlayerHelper.GetGrandCompany()))
             {
                 DebugLog("Moving to GC Supply");
-                if (Plugin.Configuration.AutoGCTurninUseTicket && InventoryHelper.ItemCount(_aetheryteTicketId) > 0)
+                if (Plugin.Configuration.AutoGCTurninUseTicket && Svc.ClientState.TerritoryType != GotoBarracksHelper.BarracksTerritoryType(PlayerHelper.GetGrandCompany()) && InventoryHelper.ItemCount(_aetheryteTicketId) > 0)
                 {
                     if (!PlayerHelper.IsCasting)
                         InventoryHelper.UseItem(_aetheryteTicketId);

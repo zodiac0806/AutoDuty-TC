@@ -21,11 +21,25 @@ namespace AutoDuty.Multibox
             this.port    = port;
         }
 
-        public TcpTransport(int port)
+        private TcpTransport(IPAddress address, int port)
         {
-            this.address = IPAddress.Any;
+            this.address = address;
             this.port    = port;
         }
+
+        // 主機端只綁設定的位址，不監聽所有介面；要收其他電腦的連線須明確填本機的區網位址。
+        public static TcpTransport ForServer(string? listenAddress, int port)
+        {
+            if (!IPAddress.TryParse(listenAddress?.Trim(), out IPAddress? parsed))
+            {
+                Svc.Log.Warning($"[Multibox] Listen address \"{listenAddress}\" is not a valid IP address; listening on 127.0.0.1 only.");
+                parsed = IPAddress.Loopback;
+            }
+
+            return new TcpTransport(parsed, port);
+        }
+
+        public string Endpoint => $"{this.address}:{this.port}";
 
         public void StartServer(int backlog = 3)
         {
