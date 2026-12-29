@@ -408,15 +408,35 @@
       "Tag": "Treasure",
       "Name": "MoveTo",
       "Position": {
-        "X": 123.25183,
+        "X": 122.73205,
         "Y": -4.0,
-        "Z": 20.591078
+        "Z": 19.887089
       },
       "Arguments": [
         ""
       ],
       "Conditions": [],
       "Note": "Helps avoid getting stuck in the doorway."
+    },
+    {
+      "Tag": "Treasure",
+      "Name": "ModifyIndex",
+      "Position": {
+        "X": 0.0,
+        "Y": 0.0,
+        "Z": 0.0
+      },
+      "Arguments": [
+        "-3"
+      ],
+      "Conditions": [
+        {
+          "$type": "AutoDuty.Data.PathActionConditionCollision, AutoDuty",
+          "type": "CollisionBox",
+          "id": 15859751074136064
+        }
+      ],
+      "Note": "Goes back if you still have the Fruit of Knowledge."
     },
     {
       "Tag": "Treasure",

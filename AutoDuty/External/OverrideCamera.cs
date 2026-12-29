@@ -10,14 +10,10 @@ using System.Numerics;
 
 namespace AutoDuty.External;
 
-// NOTE: the old hand-rolled `CameraEx` struct is gone on purpose (same fix as vnavmesh/Lifestream on
-// TC 7.20). Its 0x130-based FieldOffsets are the pre-7.20 layout — TC 7.20 shifted the native struct
-// +0x10, so DirH at 0x130 now reads FoV. Worse, the old prologue signature
-// (40 53 48 83 EC 70 44 0F 29 44 24 ?? 48 8B D9) still scans on TC 7.20 but resolves to the WRONG
-// function, so the hook was silently detouring an unrelated function and writing floats through its
-// first argument. Use FFXIVClientStructs.FFXIV.Client.Game.Camera (verified against the API13 pin)
-// and the prologue signature vnavmesh verified on TC 7.20, kept fallible so a future mismatch only
-// disables camera auto-facing instead of failing the whole plugin load.
+// NOTE: do not reintroduce a hand-rolled camera struct or the old prologue signature
+// (40 53 48 83 EC 70 44 0F 29 44 24 ?? 48 8B D9): the TC layout differs and that signature still scans
+// but resolves to the WRONG function. Use FFXIVClientStructs.FFXIV.Client.Game.Camera and keep the
+// signature fallible, so a mismatch only disables camera auto-facing instead of failing the plugin load.
 
 public unsafe class OverrideCamera : IDisposable
 {
@@ -69,23 +65,17 @@ public unsafe class OverrideCamera : IDisposable
 
     // fail-closed: a detour is a managed function the *native* code calls directly, so a managed
     // exception escaping it unwinds through native frames that have no handler for it. Everything we
-    // add on top of Original() therefore runs inside a try, and the degraded behaviour is "don't
-    // override" - Original has already run, so the game's own camera handling passes through intact.
-    // The most realistic exception source here is Framework.Instance(): it is a ClientStructs
-    // [StaticAddress], and when its signature stops resolving it *throws* InvalidOperationException
-    // (InteropGenerator's ThrowHelper.ThrowNullAddress) instead of returning null.
-    // NOTE: this does NOT protect against AccessViolationException (corrupted-state, uncatchable in
-    // .NET Core). What it catches is managed exceptions.
+    // add on top of Original() therefore runs inside a try; the degraded behaviour is "don't override"
+    // (Original has already run). Framework.Instance() *throws* InvalidOperationException when its
+    // signature stops resolving. NOTE: this does NOT protect against AccessViolationException.
     private long _detourErrors;
     private DateTime _lastDetourErrorLog = DateTime.MinValue;
 
     private void OnDetourError(Exception ex)
     {
         ++_detourErrors;
-        // this runs per frame - never log unthrottled. Information (not Debug) because the user
-        // runs at LogLevel 1 (Serilog Verbose=0/Debug=1), so Debug is NOT filtered out - but a
-        // real log carries 120k-690k Debug lines and anything we want reported back would drown
-        // in them. Only Verbose is a true blind spot.
+        // this runs per frame - never log unthrottled. Information because this is a diagnostic
+        // we want the user to report back.
         var now = DateTime.UtcNow;
         if (now - _lastDetourErrorLog < TimeSpan.FromSeconds(30))
             return;
@@ -102,14 +92,9 @@ public unsafe class OverrideCamera : IDisposable
                 return;
             if (IgnoreUserInput || inputMode == 0) // let user override...
             {
-                // 🔴 上面那圈 try/catch 擋的是「特徵碼失配 -> ThrowNullAddress 丟
-                //    InvalidOperationException」(就是上面註解講的那個),但那不是唯一的失敗形式。
-                //    Framework.Instance() 是 [StaticAddress("48 8B 1D ?? ?? ?? ?? 8B 7C 24 64", 3,
-                //    isPointer: true)],產生器對 isPointer:true 產出的是
-                //    「if (ppInstance is null) Throw...; return *ppInstance;」——
-                //    判空判的是**外層指標槽的位址**(特徵碼有沒有解析成功),回傳的卻是**槽裡的內容**,
-                //    而那個內容在遊戲還沒建好/正在拆掉 Framework 時合法為 null,從頭到尾沒被判過。
-                //    裸解參考它是 AccessViolationException —— 上面註解自己也寫了 catch 攔不到。
+                // 🔴 上面那圈 try/catch 擋的是特徵碼失配(ThrowNullAddress),但 Framework.Instance() 是 isPointer: true:
+                //    判空判的是**外層指標槽的位址**,回傳的卻是**槽裡的內容**,而那個內容在遊戲還沒建好/正在拆掉
+                //    Framework 時合法為 null。裸解參考它是 AccessViolationException,catch 攔不到。
                 // fail-closed:拿不到就當這一幀 dt = 0。Original() 已先跑過,
                 //    遊戲自己的鏡頭處理原封不動。每幀都會跑,刻意不寫 log。
                 var framework = Framework.Instance();

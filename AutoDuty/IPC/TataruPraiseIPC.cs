@@ -47,16 +47,23 @@ internal static class TataruPraiseIPC
     internal const string CategoryDutyRunStopped = "跑本停止";
 
     /// <summary>
+    /// 「自動化卡住、要人來處理」，逐字對應 TataruPraise 的 <c>PraiseCategory.NeedHelp</c>
+    /// （Artisan、Questionable 用的同一個鍵）。只給判定成卡住的停止用，正常收工走 <see cref="CategoryDutyRunStopped"/>。
+    /// </summary>
+    internal const string CategoryNeedHelp = "需要幫忙";
+
+    /// <summary>
     /// 請塔塔露念一句。對方沒裝、關著、冷卻中、或池裡沒東西，這裡都是安靜的 no-op。
     /// </summary>
     /// <param name="reason">寫進記錄用的來源描述（英文原文），讓 log 分得出是哪一條邊觸發的。</param>
+    /// <param name="category">情境鍵，只能傳本類別的常數。</param>
     /// <remarks>
     /// 🔴 <b>這個方法自己沒有去重。</b>呼叫端必須確定自己站在「狀態邊緣」上——
     /// AutoDuty 的 <c>Stage</c> setter <b>沒有</b> early-return 守衛，已經是 <c>Stopped</c> 時
     /// 再賦值一次仍會整段跑一遍，所以呼叫端那邊有一個 <c>_stage == Stage.Stopped</c> 的邊緣判斷。
     /// 少了它的失敗形式是「一直念」，不是報錯。
     /// </remarks>
-    internal static void TryPraise(string reason)
+    internal static void TryPraise(string reason, string category = CategoryDutyRunStopped)
     {
         try
         {
@@ -66,16 +73,16 @@ internal static class TataruPraiseIPC
             //    我這個情境一句都沒有」時它照樣回 true，這道閘門等於白做。
             // 這一步同時兼作「對方在不在」的探測——沒註冊就會在這裡擲 IpcNotReadyError。
             if (!Svc.PluginInterface.GetIpcSubscriber<string, bool>(TagIsAvailableFor)
-                    .InvokeFunc(CategoryDutyRunStopped))
+                    .InvokeFunc(category))
                 return;
 
             bool accepted = Svc.PluginInterface.GetIpcSubscriber<string, bool>(TagPraise)
-                               .InvokeFunc(CategoryDutyRunStopped);
+                               .InvokeFunc(category);
 
             // Information 級：這是「使用者說沒出聲」時唯一問得出真相的一行。
             // ⚠️ 回傳 false 不是錯誤：可能還在冷卻，也可能池裡這個情境一句都沒有。
             Svc.Log.Information(
-                $"[TataruPraise] {reason}：Praise(「{CategoryDutyRunStopped}」) 回傳 {accepted}。");
+                $"[TataruPraise] {reason}：Praise(「{category}」) 回傳 {accepted}。");
         }
         catch (IpcNotReadyError)
         {

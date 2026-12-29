@@ -10,13 +10,8 @@ namespace AutoDuty.Helpers
 {
     internal static class FollowHelper
     {
-        // ⚠️ 不要把 IGameObject 存進欄位跨 tick 用。
-        // Dalamud 的 GameObject.Address 在建構時就凍結、永不重新解析
-        // (GameObject.cs:137-139,所有屬性都走 Struct => (GameObject*)this.Address),
-        // 而 IGameObject.IsValid() 只檢查「玩家有沒有登入」、完全不驗證位址
-        // (GameObject.cs:170-177)。所以存 IGameObject == 存一根原生指標。
-        // 原本的寫法在護送 NPC 消失、團滅、換區之後仍以 20Hz 持續解參考
-        // (ClientState_TerritoryChanged 完全沒有清除它)→ 攔不到的 AccessViolation。
+        // ⚠️ 不要把 IGameObject 存進欄位跨 tick 用:包裝是共用的、位址會被就地改寫,IsValid() 只檢查有沒有登入,
+        // 護送 NPC 消失、團滅、換區之後繼續解參考就是攔不到的 AccessViolation。
         // 正解:存 GameObjectId,每次用時重查物件表,查不到就自己停下來。
         private static ulong? _followTargetId = null;
         private static float _followDistance = 0.25f;

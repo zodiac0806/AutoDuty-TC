@@ -17,18 +17,16 @@ namespace AutoDuty.IPC
     /// 我們只押著自己那一把，放約或逾時就自動還原，<b>使用者那格欄位一個字都不會被動到</b>。
     /// </para>
     /// <para>
-    /// 🔴 <b>永久持有比改動前更霸道</b>：押著的期間別人的 <c>Path.SetTolerance</c> 完全不生效
+    /// 🔴 <b>押著不放比直接寫入更霸道</b>：押著的期間別人的 <c>Path.SetTolerance</c> 完全不生效
     /// （使用者的值被我們的租約值蓋過去）。所以一定要有放約點 ——
     /// <see cref="ReleaseAndRestore"/>（AutoDuty 停止）與 <see cref="Tick"/> 的閒置放約。
     /// </para>
     /// <para>
     /// ⚠️ <b>執行緒</b>：<see cref="Request"/> 與 <see cref="Tick"/> 走 Framework 執行緒，
     /// 而 <see cref="ReleaseAndRestore"/> 可以從 UI 按鈕（繪製執行緒）進來 ⇒ 狀態全程上鎖。
-    /// 🔴 <b>鎖內只碰欄位</b>：絕不呼叫 IPC、絕不寫 log、絕不碰 ImGui、絕不做檔案 I/O。
-    /// 每一段都是「鎖內拍快照 → 出鎖做事 → 需要時再進鎖記錄結果」。
+    /// 🔴 <b>鎖內只碰欄位</b>：絕不呼叫 IPC、絕不寫 log、絕不碰 ImGui、絕不做檔案 I/O；每一段都是「鎖內拍快照 → 出鎖做事 → 需要時再進鎖記錄結果」。
     /// 🔴 <b>絕不使用 ECommons 的 EzThrottler</b> —— 它是整個外掛共用的靜態 <c>Dictionary</c>
-    /// 且零同步，從非 Framework 執行緒碰它的失敗形式是<b>字典本身壞掉</b>，
-    /// 還會連帶弄壞同一外掛內所有模組的節流。這裡的節流一律自己算 <see cref="Environment.TickCount64"/>。
+    /// 且零同步，從非 Framework 執行緒碰它會把<b>字典本身</b>弄壞。這裡的節流一律自己算 <see cref="Environment.TickCount64"/>。
     /// </para>
     /// </remarks>
     internal static class VnavmeshToleranceLease
@@ -67,7 +65,7 @@ namespace AutoDuty.IPC
         /// </remarks>
         private const int ProbeIntervalMilliseconds = 60_000;
 
-        /// <summary>舊路徑還原時寫回的值。<b>改動前的常數，逐字保留。</b></summary>
+        /// <summary>舊路徑還原時寫回的值。</summary>
         private const float LegacyRestoreTolerance = 0.25f;
 
         /// <summary>只保護下面那幾個欄位。<b>鎖內不做任何 IPC／log／I/O。</b></summary>
@@ -93,7 +91,7 @@ namespace AutoDuty.IPC
         /// </summary>
         /// <remarks>
         /// 🔴 這個旗標決定停止時<b>要不要做舊路徑的還原</b>。沒寫過就不要碰使用者的欄位 ——
-        /// 改動前那段無條件的還原（<c>GetTolerance() &gt; 0.25 就寫回 0.25</c>）在租約模式下
+        /// 無條件的還原（<c>GetTolerance() &gt; 0.25 就寫回 0.25</c>）在租約模式下
         /// 會變成<b>新的越權</b>：<c>Path.GetTolerance</c> 回的是「實際生效的值」（租約值 ?? 使用者的值），
         /// 讀到的可能是我們自己、甚至是<b>別的外掛</b>押著的租約值，
         /// 而寫回去的目標卻是<b>使用者那格欄位</b> ⇒ 等於拿別人的租約值去改使用者的設定。
@@ -141,25 +139,11 @@ namespace AutoDuty.IPC
                     return;
                 }
 
-                lease = TryAcquire(now);
-                if (lease == Guid.Empty)
-                {
-                    WriteLegacy(tolerance);
-                    return;
-                }
-
-                if (ApplyLeasedTolerance(lease, tolerance))
-                    return;
-
-                // 剛拿到就套不上（幾乎不可能）。🔴 這裡刻意不重設重探冷卻，
-                // 否則會變成「取得 → 套不上 → 立刻再取得」的每幀迴圈，把 vnavmesh 的
-                // 租約上限（32 把）吃光並洗爆使用者的 log。
-                DropStaleLease(lease, resetProbeCooldown: false);
-                WriteLegacy(tolerance);
+                AcquireAndApply(now, tolerance, acquireFailedLog: null);
                 return;
             }
 
-            if (ApplyLeasedTolerance(lease, tolerance))
+            if (VNavmeshExtraIPC.Path_SetLeasedTolerance(lease, tolerance))
                 return;
 
             // 手上這把在提供端已經不在了（逾時被掃掉，或 vnavmesh 重載過）。
@@ -215,7 +199,7 @@ namespace AutoDuty.IPC
             if (!renew)
                 return;
 
-            if (RenewLease(lease))
+            if (VNavmeshExtraIPC.Path_RenewSuppressionFor(lease, LeaseMilliseconds))
                 return;
 
             // 續約回 false ＝那把已經不在了，必須重新取得，不能繼續假設自己還押著。
@@ -230,19 +214,7 @@ namespace AutoDuty.IPC
                 _nextProbeAt = 0;
             }
 
-            var fresh = TryAcquire(now);
-            if (fresh == Guid.Empty)
-            {
-                Svc.Log.Information("[AutoDuty] 重新取得 vnavmesh 路徑容許值租約失敗，退回舊的 Path.SetTolerance 寫入。");
-                WriteLegacy(desired);
-                return;
-            }
-
-            if (ApplyLeasedTolerance(fresh, desired))
-                return;
-
-            DropStaleLease(fresh, resetProbeCooldown: false);
-            WriteLegacy(desired);
+            AcquireAndApply(now, desired, "[AutoDuty] 重新取得 vnavmesh 路徑容許值租約失敗，退回舊的 Path.SetTolerance 寫入。");
         }
 
         /// <summary>
@@ -265,7 +237,7 @@ namespace AutoDuty.IPC
             if (!legacy)
                 return;
 
-            // ── 改動前的還原邏輯，逐字保留（只在我們真的寫過使用者那格欄位時才走到）──
+            // ── 舊路徑的還原（只在我們真的寫過使用者那格欄位時才走到）──
             if (VNavmesh_IPCSubscriber.IsEnabled && VNavmesh_IPCSubscriber.Path_GetTolerance() > LegacyRestoreTolerance)
                 VNavmesh_IPCSubscriber.Path_SetTolerance(LegacyRestoreTolerance);
         }
@@ -273,18 +245,7 @@ namespace AutoDuty.IPC
         /// <summary>取一把租約。回 <see cref="Guid.Empty"/>＝提供端給不了（沒裝／太舊／已達上限）。</summary>
         private static Guid TryAcquire(long now)
         {
-            Guid lease;
-            try
-            {
-                lease = VNavmeshExtraIPC.Path_AcquireSuppressionFor(LeaseOwner, LeaseMilliseconds);
-            }
-            catch
-            {
-                // SafeWrapper 只吃 IpcNotReadyError（吃掉之後回 default ＝ Guid.Empty）；
-                // 別的例外（例如 IpcTypeMismatchError）不能讓它打斷 Framework.Update。
-                lease = Guid.Empty;
-            }
-
+            Guid lease = VNavmeshExtraIPC.Path_AcquireSuppressionFor(LeaseOwner, LeaseMilliseconds);
             if (lease == Guid.Empty)
             {
                 lock (Gate)
@@ -303,30 +264,26 @@ namespace AutoDuty.IPC
             return lease;
         }
 
-        /// <summary>把值押到租約上。回 <see langword="false"/>＝這把租約在提供端已經不在了。</summary>
-        private static bool ApplyLeasedTolerance(Guid lease, float tolerance)
+        /// <summary>取一把新租約並押上 <paramref name="tolerance"/>；取不到（先寫 <paramref name="acquireFailedLog"/>，null＝不寫）或剛拿到就套不上，都退回舊路徑。</summary>
+        private static void AcquireAndApply(long now, float tolerance, string? acquireFailedLog)
         {
-            try
+            Guid lease = TryAcquire(now);
+            if (lease == Guid.Empty)
             {
-                return VNavmeshExtraIPC.Path_SetLeasedTolerance(lease, tolerance);
+                if (acquireFailedLog != null)
+                    Svc.Log.Information(acquireFailedLog);
+                WriteLegacy(tolerance);
+                return;
             }
-            catch
-            {
-                return false;
-            }
-        }
 
-        /// <summary>續約（心跳）。回 <see langword="false"/>＝那把已經不在了。</summary>
-        private static bool RenewLease(Guid lease)
-        {
-            try
-            {
-                return VNavmeshExtraIPC.Path_RenewSuppressionFor(lease, LeaseMilliseconds);
-            }
-            catch
-            {
-                return false;
-            }
+            if (VNavmeshExtraIPC.Path_SetLeasedTolerance(lease, tolerance))
+                return;
+
+            // 剛拿到就套不上（幾乎不可能）。🔴 這裡刻意不重設重探冷卻，
+            // 否則會變成「取得 → 套不上 → 立刻再取得」的每幀迴圈，把 vnavmesh 的
+            // 租約上限（32 把）吃光並洗爆使用者的 log。
+            DropStaleLease(lease, resetProbeCooldown: false);
+            WriteLegacy(tolerance);
         }
 
         /// <summary>手上這把已經是廢的：丟掉本地狀態，不對提供端送 Release。</summary>
@@ -358,15 +315,8 @@ namespace AutoDuty.IPC
             if (lease == Guid.Empty)
                 return;
 
-            try
-            {
-                VNavmeshExtraIPC.Path_ReleaseSuppression(lease);
-            }
-            catch
-            {
-                // 交不回去也不要緊：提供端會讓它自行逾時（上限 5 分鐘）並寫一行 Information。
-            }
-
+            // 交不回去也不要緊：提供端會讓它自行逾時（上限 5 分鐘）並寫一行 Information。
+            VNavmeshExtraIPC.Path_ReleaseSuppression(lease);
             Svc.Log.Information($"[AutoDuty] 已交回 vnavmesh 路徑容許值租約 {lease}（{reason}）。");
         }
 

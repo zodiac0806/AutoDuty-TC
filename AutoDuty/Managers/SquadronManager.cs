@@ -46,19 +46,11 @@ namespace AutoDuty.Managers
             _taskManager.Enqueue(() => GenericHelpers.TryGetAddonByName("GcArmyCapture", out addon) && GenericHelpers.IsAddonReady(addon), "RegisterSquadron");
             
             // Select Mission
-            // 🔴 這一組(選任務 / 按 OK / 確認框)原本都是 Enqueue(Action)。ECommons LegacyTaskManager
-            //    的 Action 多載一律包成「{ task(); return true; }」(TaskManager@Enqueue.cs:63)——
-            //    AddonPressGuard 擋下時 FireCallBack 回的 false 被吞掉,這一步照樣算「做完」。
-            //    而下面那一步是 int.MaxValue 的無限等待,等的又正好是「這一發有沒有真的送出去」的
-            //    下游結果(TerritoryType 有沒有變成該副本)⇒ 守衛擋一次就是佇列永遠卡在那裡、
-            //    TaskManager.IsBusy 恆真、自動化整條停住而且不會自己恢復。
-            //    改成回傳 TryFireCallBack 的結果(綁 Func<bool?> 多載):擋下就回 false、下一幀再來;
-            //    守衛最多擋 AddonPressGuard.DefaultEscapeFrames(90 幀),遠早於這一步的 10 秒逾時
-            //    (TaskManager.TimeLimitMS 預設 10000,AutoDuty 的實例 AbortOnTimeout=false)。
+            // 🔴 這一組(選任務 / 按 OK / 確認框)都要回傳 TryFireCallBack 的結果(綁 Func<bool?> 多載),不可以用 Enqueue(Action):
+            //    Action 多載一律算「做完」,AddonPressGuard 擋下時的 false 被吞掉,而下面那一步是 int.MaxValue 的無限等待 ⇒ 佇列永遠卡在那裡。
+            //    擋下就回 false、下一幀再來;守衛最多擋 AddonPressGuard.DefaultEscapeFrames(90 幀),遠早於這一步的 10 秒逾時。
             //    🔴 回 false 不可能變成回 null —— null 才會讓 TaskManager.Abort() 清掉整條佇列。
-            //    🔴 一併把跨幀指標拿掉:原本沿用上一步(上一幀)抓到的 addon,一旦會重試,
-            //    那個指標就從「1 幀前」變成「數百幀前」,而 FireCallBackCore 第一件事就是
-            //    ResolveAddonName(addon) 解參 —— 所以每一幀自己重新取窗。
+            //    🔴 每一幀自己重新取窗,不沿用上一步(上一幀)抓到的 addon:FireCallBackCore 第一件事就是 ResolveAddonName(addon) 解參。
             _taskManager.Enqueue(() =>
                                  {
                                      if (!GenericHelpers.TryGetAddonByName("GcArmyCapture", out AtkUnitBase* addonCapture)

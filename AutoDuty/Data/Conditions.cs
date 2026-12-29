@@ -65,6 +65,10 @@ namespace AutoDuty.Data
             { "!=", (x, y) => Convert.ToSingle(x) != Convert.ToSingle(y) }
         };
 
+        /// <summary>兩個數字依 <paramref name="operatorValue"/> 比較;不認得的運算子＝不成立。</summary>
+        protected static bool Compare(string operatorValue, object left, object right) =>
+            Operations.TryGetValue(operatorValue, out Func<object, object, bool>? operation) && operation(left, right);
+
         /// <summary>條件是否成立。實作必須自己吞掉例外語意上的「不知道」,回 false 代表不執行該步驟。</summary>
         public abstract bool IsFulfilled();
 
@@ -120,13 +124,7 @@ namespace AutoDuty.Data
         public uint   quantity;
         public string operatorValue = ">";
 
-        public override bool IsFulfilled()
-        {
-            if (!Operations.TryGetValue(this.operatorValue, out Func<object, object, bool>? operationFunc))
-                return false;
-
-            return operationFunc(InventoryHelper.ItemCount(this.itemId), this.quantity);
-        }
+        public override bool IsFulfilled() => Compare(this.operatorValue, InventoryHelper.ItemCount(this.itemId), this.quantity);
 
         public override string Describe() => $"物品{this.itemId}{this.operatorValue}{this.quantity}";
     }
@@ -225,8 +223,7 @@ namespace AutoDuty.Data
                 !TryResolve(this.target, this.targetId, this.targetLoc, out Vector3 targetVec))
                 return false;
 
-            return Operations.TryGetValue(this.operatorValue, out Func<object, object, bool>? operationFunc) &&
-                   operationFunc(Vector3.Distance(originVec, targetVec), this.distance);
+            return Compare(this.operatorValue, Vector3.Distance(originVec, targetVec), this.distance);
         }
 
         public override string Describe() => $"距離{this.operatorValue}{this.distance:0.##}";
@@ -260,7 +257,7 @@ namespace AutoDuty.Data
     ///     靠場景開關、而不是靠戰鬥狀態判斷的等待。
     ///     <para>
     ///     🔴 <c>LayoutWorld.Instance()</c> 是 <c>[StaticAddress(..., isPointer: true)]</c> 的靜態槽,
-    ///     切場景／讀取中會**合法地回傳 null**(vnavmesh 的 DebugLayout.cs 逐字記著這件事)。
+    ///     切場景／讀取中會**合法地回傳 null**。
     ///     上游實作直接對 <c>LayoutWorld.Instance()-&gt;ActiveLayout</c> 解參、沒有判空 —— 這裡補上。
     ///     AccessViolationException 在 .NET Core 是 corrupted-state exception,
     ///     呼叫端 AutoDuty.cs 的 try/catch **攔不到**,崩掉的是整個遊戲。
@@ -341,8 +338,7 @@ namespace AutoDuty.Data
             // 只取那個 int 欄位,不整份複製 0x160 bytes 的結構。
             int current = (*todos)[(int)this.index].CurrentCount;
 
-            return Operations.TryGetValue(this.operatorValue, out Func<object, object, bool>? operationFunc) &&
-                   operationFunc(current, this.count);
+            return Compare(this.operatorValue, current, this.count);
         }
 
         public override string Describe() => $"副本目標{this.index}進度{this.operatorValue}{this.count}";
@@ -357,7 +353,7 @@ namespace AutoDuty.Data
     {
         public override ConditionType ParseKey => ConditionType.Or;
 
-        public override bool IsFulfilled() => this.conditions.Count > 0 && this.conditions.Any(x => x.IsFulfilled());
+        public override bool IsFulfilled() => this.conditions.Any(x => x.IsFulfilled());
 
         public override string Describe() => $"任一({string.Join(" | ", this.conditions.Select(x => x.Describe()))})";
     }

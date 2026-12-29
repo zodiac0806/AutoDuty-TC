@@ -34,9 +34,13 @@ namespace AutoDuty.Helpers
         {
             get
             {
-                T helper = new();
-                ActiveHelper.activeHelpers.Add(helper);
-                return instance ??= helper;
+                // 只登記真正的那一份：每次存取都 new 會讓停止清單累積用不到的副本，每份停止時各掛一份收尾。
+                if (instance == null)
+                {
+                    instance = new();
+                    ActiveHelper.activeHelpers.Add(instance);
+                }
+                return instance;
             }
         }
 
@@ -94,6 +98,8 @@ namespace AutoDuty.Helpers
 
             SchedulerHelper.DescheduleAction($"Helper_{this.Name}_TimeOut");
 
+            // 先退再掛：Stop() 可能被連呼多次，同一個收尾只該掛一份。
+            Svc.Framework.Update -= this.HelperStopUpdate;
             Svc.Framework.Update += this.HelperStopUpdate;
             Svc.Framework.Update -= this.HelperUpdate;
         }

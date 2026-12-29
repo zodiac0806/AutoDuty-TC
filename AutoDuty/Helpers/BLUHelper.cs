@@ -29,8 +29,6 @@ namespace AutoDuty.Helpers
         private static readonly Dictionary<uint, BLUSpell> spellsById    = [];
         private static readonly Dictionary<byte, BLUSpell> spellsByEntry = [];
 
-        private static ExcelSheet<AozAction>? aozActions;
-
         private static bool initialized;
         private static bool initFailed;
 
@@ -43,7 +41,7 @@ namespace AutoDuty.Helpers
 
             try
             {
-                aozActions = Svc.Data.GetExcelSheet<AozAction>();
+                ExcelSheet<AozAction>          aozActions     = Svc.Data.GetExcelSheet<AozAction>();
                 ExcelSheet<AozActionTransient> aozActionsData = Svc.Data.GetExcelSheet<AozActionTransient>();
 
                 foreach (AozAction aozAction in aozActions)
@@ -79,11 +77,10 @@ namespace AutoDuty.Helpers
         private static bool TryNormalToAoz(uint actionId, out BLUSpell? spell)
         {
             spell = null;
-            if (actionId == 0 || aozActions == null)
+            if (actionId == 0)
                 return false;
 
-            // 上游這裡是 spellsById[NormalToAoz(u)],查不到會丟 KeyNotFoundException。
-            // 改成走已建好的字典做反查,查不到就回 false。
+            // 刻意不照上游用索引子(查不到會丟 KeyNotFoundException):走已建好的字典做反查,查不到就回 false。
             spell = spellsById.Values.FirstOrDefault(s => s.ActionId == actionId);
             return spell != null;
         }

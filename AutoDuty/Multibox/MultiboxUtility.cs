@@ -1,6 +1,7 @@
 namespace AutoDuty.Multibox;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -12,6 +13,7 @@ using Windows;
 using ECommons;
 using ECommons.Automation;
 using ECommons.DalamudServices;
+using ECommons.LanguageHelpers;
 using ECommons.PartyFunctions;
 using ECommons.UIHelpers.AddonMasterImplementations;
 using FFXIVClientStructs.FFXIV.Client.System.String;
@@ -22,28 +24,21 @@ using Lumina.Excel.Sheets;
 
 /// <summary>
 /// 多開協調(Multibox)。移植自上游 erdelf/AutoDuty 的 AutoDuty/Multibox/MultiboxUtility.cs。
-///
-/// 🔴 紅線:一律手動觸發、預設關、沒有任何自動啟動點。
-///    <see cref="MultiboxConfiguration.MultiBox"/> 標了 [JsonIgnore] ⇒ **永遠不會寫進設定檔**,
-///    所以每次載入外掛都是關的,不存在「上次開著這次自動接上」的路徑。唯一的開關是
-///    ConfigTab 裡使用者自己按的核取方塊。
-///
-/// 📌 與上游的差異(本 fork 結構較舊,不是照抄):
-///  1. 上游 Plugin 的成員是 indexer/action 小寫,本 fork 是 Indexer/Action,且 InDungeon
-///     是實例成員 ⇒ 一律走 Plugin 這個靜態單例。
-///  2. 上游用 Newtonsoft(ConfigurationMain.JsonSerializerSettings)序列化路徑,本 fork 的
-///     PathAction 掛的是 System.Text.Json 的 [JsonPropertyName] ⇒ 改用 BuildTab.jsonSerializerOptions,
-///     否則欄名對不上會靜默序列化成空物件。
-///  3. 上游 Stage 列舉有 Idle = 11,本 fork 沒有。上游的 `Stage = Idle; Stage = Reading_Path;`
-///     在本 fork 的 Stage setter 裡兩者都不命中任何 case ⇒ 等價於直接設 Reading_Path。
-///     🔴 **不可以拿 Stage.Stopped 代替 Idle** —— 本 fork 的 setter 對 Stopped 會呼叫
-///     StopAndResetALL(),那會直接把整趟跑停掉。
-///  4. 本 pin 的 CStringPointer **沒有** string → CStringPointer 的隱式轉換(只有反向),
-///     上游的 InviteToParty(cid, client.CName, worldId) 在這裡編不過 ⇒ 自行 marshal 成 byte*。
-///  5. InfoProxyPartyInvite.Instance() 一律判空後才解參考(上游直接解)。
-///  6. World 查表改用 TryGetRow:WorldId 來自連線對端,是不可信輸入,GetRow 查無此列會擲
-///     ArgumentOutOfRangeException。
 /// </summary>
+/// <remarks>
+/// 🔴 紅線:一律手動觸發、預設關、沒有任何自動啟動點。<see cref="MultiboxConfiguration.MultiBox"/> 標了 [JsonIgnore] ⇒
+/// **永遠不會寫進設定檔**,每次載入外掛都是關的;唯一的開關是 ConfigTab 裡使用者自己按的核取方塊。
+/// <para>
+/// 📌 與上游的差異(本 fork 結構較舊,不是照抄):成員走 Plugin 這個靜態單例(Indexer/Action);
+/// 路徑序列化用 BuildTab.jsonSerializerOptions(PathAction 掛的是 System.Text.Json 的 [JsonPropertyName],用 Newtonsoft 欄名對不上會靜默序列化成空物件);
+/// InfoProxyPartyInvite.Instance() 一律判空後才解參考;World 查表用 TryGetRow(WorldId 來自連線對端,是不可信輸入);
+/// 本 pin 的 CStringPointer 沒有 string 的隱式轉換,InviteToParty 的名字自行 marshal 成 byte*。
+/// </para>
+/// <para>
+/// 🔴 上游 Stage 列舉有 Idle = 11,本 fork 沒有:上游的 `Stage = Idle; Stage = Reading_Path;` 等價於直接設 Reading_Path。
+/// **不可以拿 Stage.Stopped 代替 Idle** —— 本 fork 的 setter 對 Stopped 會呼叫 StopAndResetALL(),那會直接把整趟跑停掉。
+/// </para>
+/// </remarks>
 public static class MultiboxUtility
 {
     public class MultiboxConfiguration
@@ -65,6 +60,9 @@ public static class MultiboxUtility
                 Set(this.multiBox);
             }
         }
+
+        /// <summary>卸載用:只把開關歸零,不走 <see cref="Set"/>(主機端停止會送 <c>/partycmd breakup</c>)。</summary>
+        internal void ClearForUnload() => this.multiBox = false;
 
         public bool          SynchronizePath { get; set; } = true;
         public bool          Host            { get; set; } = false;
@@ -160,6 +158,52 @@ public static class MultiboxUtility
             Client.Set(on);
     }
 
+    /// <summary>
+    /// 插件卸載時收掉多開:停監聽、取消連線迴圈(取消會關掉 socket／管道,解開卡在同步讀取上的迴圈),
+    /// 最多等 <paramref name="timeoutMs"/> 毫秒,逾時記一次 Warning 放手。不擲例外。
+    /// </summary>
+    /// <remarks>刻意不走 <c>Set(false)</c>:主機端的停止會解散小隊,卸載／熱重載不該動到使用者的小隊。</remarks>
+    internal static void Shutdown(int timeoutMs)
+    {
+        try
+        {
+            List<Task> pending = [];
+            try
+            {
+                Config.ClearForUnload();
+            }
+            catch (Exception ex)
+            {
+                ErrorLog($"Shutdown: clearing MultiBox flag failed: {ex.Message}");
+            }
+
+            bool hadServer = Server.Shutdown(pending);
+            bool hadClient = Client.Shutdown(pending);
+            if (!hadServer && !hadClient)
+                return;
+
+            bool finished;
+            try
+            {
+                finished = Task.WhenAll(pending).Wait(timeoutMs);
+            }
+            catch (AggregateException)
+            {
+                finished = true; // 取消／失敗也是已結束
+            }
+
+            int stillRunning = pending.Count(t => !t.IsCompleted);
+            if (finished)
+                Svc.Log.Information($"[Multibox] 卸載:已停止{(hadServer ? "主機端監聽" : "")}{(hadServer && hadClient ? "與" : "")}{(hadClient ? "用戶端連線" : "")},{pending.Count} 條連線迴圈都已結束。");
+            else
+                Svc.Log.Warning($"[Multibox] 卸載:{stillRunning}/{pending.Count} 條連線迴圈在 {timeoutMs} 毫秒內沒有結束,不再等待(socket／管道已關閉)。");
+        }
+        catch (Exception ex)
+        {
+            ErrorLog($"Shutdown error: {ex}");
+        }
+    }
+
     internal static class Server
     {
         public const             int             MAX_SERVERS   = 3;
@@ -173,6 +217,10 @@ public static class MultiboxUtility
 
         private static ITransport?              transport;
         private static CancellationTokenSource? serverCts;
+        private static Task?                    acceptTask;
+
+        // 連線迴圈(執行緒池)寫、卸載時框架執行緒讀,一律 Volatile。
+        private static readonly Task?[] handlerTasks = new Task?[MAX_SERVERS];
 
         /// <summary>伺服器是否真的起來了(供 UI 顯示,不參與任何決策)。</summary>
         internal static bool Running => transport != null;
@@ -201,22 +249,57 @@ public static class MultiboxUtility
             {
                 if (transport != null) return;
 
-                transport = Config.TransportType switch
+                ITransport created = Config.TransportType switch
                 {
                     TransportType.NamedPipe => new NamedPipeTransport(Config.PipeName),
-                    TransportType.Tcp       => new TcpTransport(Config.ServerPort),
+                    TransportType.Tcp       => TcpTransport.ForServer(Config.ServerAddress, Config.ServerPort),
                     _                       => throw new NotImplementedException(Config.TransportType.ToString()),
                 };
 
-                transport.StartServer(MAX_SERVERS);
+                // 綁定成功才指派:transport 非 null 就是 UI 的「主機已啟動」,失敗時留著會畫成綠色卻沒在監聽。
+                try
+                {
+                    created.StartServer(MAX_SERVERS);
+                }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        created.Dispose();
+                    }
+                    catch (Exception disposeEx)
+                    {
+                        DebugLog($"Dispose after failed StartServer: {disposeEx.Message}");
+                    }
+
+                    ReportStartFailure(created, ex);
+                    return;
+                }
+
+                transport = created;
                 serverCts = new CancellationTokenSource();
-                Task.Run(() => AcceptLoop(serverCts.Token), serverCts.Token);
-                Svc.Log.Information($"[Multibox] 主機端已啟動,傳輸方式 {Config.TransportType}");
+                acceptTask = Task.Run(() => AcceptLoop(serverCts.Token), serverCts.Token);
+                Svc.Log.Information($"[Multibox] 主機端已啟動,傳輸方式 {Config.TransportType}{(transport is TcpTransport tcp ? $",監聽 {tcp.Endpoint}" : "")}");
             }
             catch (Exception ex)
             {
                 ErrorLog($"StartServer error: {ex}");
             }
+        }
+
+        private static void ReportStartFailure(ITransport failed, Exception ex)
+        {
+            string                          where = failed is TcpTransport tcp ? tcp.Endpoint : $"pipe \"{Config.PipeName}\"";
+            System.Net.Sockets.SocketError? code  = (ex as System.Net.Sockets.SocketException)?.SocketErrorCode;
+            ErrorLog($"StartServer failed on {where} (SocketError={code?.ToString() ?? "n/a"}): {ex}");
+
+            string hint = code switch
+            {
+                System.Net.Sockets.SocketError.AddressNotAvailable => "Multibox host could not start: ?? is not an address of this computer. Turn Multibox off and set the server address to 127.0.0.1 or this computer's LAN address.".Loc(where),
+                System.Net.Sockets.SocketError.AddressAlreadyInUse => "Multibox host could not start: ?? is already in use by another program. Turn Multibox off and pick a different port.".Loc(where),
+                _                                                  => "Multibox host could not start on ??. Turn Multibox off, check the connection settings and try again; details are in the log.".Loc(where),
+            };
+            Svc.Chat.PrintError(hint, "AutoDuty");
         }
 
         private static void StopServer()
@@ -303,7 +386,55 @@ public static class MultiboxUtility
             }
         }
 
-        private static async void AcceptLoop(CancellationToken ct)
+        /// <summary>卸載用的 <see cref="StopServer"/>:不解散小隊,只取消、關監聽,把要等的迴圈放進 <paramref name="pending"/>。</summary>
+        /// <returns>主機端原本有沒有在跑。</returns>
+        internal static bool Shutdown(List<Task> pending)
+        {
+            CancellationTokenSource? cts = serverCts;
+            ITransport?              t   = transport;
+            if (cts == null && t == null)
+                return false;
+
+            // 先取消:接受到的連線都以這個 token 註冊了 Dispose,取消即關 socket／管道。
+            try
+            {
+                cts?.Cancel();
+            }
+            catch (Exception ex)
+            {
+                ErrorLog($"Shutdown cancel error: {ex.Message}");
+            }
+
+            try
+            {
+                t?.StopServer();
+                t?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                ErrorLog($"Shutdown transport error: {ex.Message}");
+            }
+
+            transport = null;
+            serverCts = null;
+
+            if (acceptTask != null)
+                pending.Add(acceptTask);
+            acceptTask = null;
+            for (int i = 0; i < MAX_SERVERS; i++)
+            {
+                Task? h = Volatile.Read(ref handlerTasks[i]);
+                if (h != null)
+                    pending.Add(h);
+                Volatile.Write(ref handlerTasks[i], null);
+            }
+
+            return true;
+        }
+
+        // 本檔四支連線迴圈一律回 Task、不用 async void:它們都從 Task.Run 進來(沒有 SynchronizationContext),
+        // async void 漏出去的例外是執行緒池上的未處理例外＝整個遊戲結束;回 Task 時最壞只是一個沒人觀察的失敗工作。
+        private static async Task AcceptLoop(CancellationToken ct)
         {
             try
             {
@@ -337,7 +468,7 @@ public static class MultiboxUtility
                     streams[idx] = new StreamString(s);
 
                     int capturedIdx = idx;
-                    _ = Task.Run(() => ConnectionHandler(s, capturedIdx, ct), ct);
+                    Volatile.Write(ref handlerTasks[capturedIdx], Task.Run(() => ConnectionHandler(s, capturedIdx, ct), ct));
                 }
             }
             catch (OperationCanceledException)
@@ -350,7 +481,7 @@ public static class MultiboxUtility
             }
         }
 
-        private static async void ConnectionHandler(Stream stream, int index, CancellationToken ct)
+        private static async Task ConnectionHandler(Stream stream, int index, CancellationToken ct)
         {
             try
             {
@@ -389,15 +520,10 @@ public static class MultiboxUtility
 
                             clients[index] = new ClientInfo(cid, split[2], wid);
 
-                            // 🔴🔴 卸載期旁路:同上 —— 無延遲的 RunOnTick 在
-                            //    IsFrameworkUnloading 為真時會就地在呼叫端執行緒執行。
-                            //    ConnectionHandler 是 async void,從 Task.Run 進來且每圈
-                            //    await Task.Delay(100) ⇒ 這裡一定是執行緒池的執行緒。
-                            //    委派裡有 PartyHelper.IsPartyMember、Player.CurrentWorldId、
-                            //    InfoProxyPartyInvite.Instance()->InviteToParty(...) —— 全是
-                            //    原生記憶體存取,卸載期正是那些結構被拆掉的時候。
-                            //    🔑 跳過等同於「這次沒送出邀請」,對端本來就要能處理
-                            //    「邀請沒來」(它只是等不到 PARTY_INVITE)。
+                            // 🔴🔴 卸載期旁路(見 SkipDuringFrameworkUnload):無延遲的 RunOnTick 在 IsFrameworkUnloading 為真時會就地在呼叫端執行緒執行,
+                            //    而 ConnectionHandler 從 Task.Run 進來 ⇒ 這裡一定是執行緒池的執行緒。
+                            //    委派裡的 PartyHelper.IsPartyMember、Player.CurrentWorldId、InviteToParty(...) 全是原生記憶體存取。
+                            //    🔑 跳過等同於「這次沒送出邀請」,對端本來就要能處理「邀請沒來」(它只是等不到 PARTY_INVITE)。
                             if (SkipDuringFrameworkUnload("送出組隊邀請"))
                                 break;
 
@@ -447,16 +573,23 @@ public static class MultiboxUtility
                             break;
                         case KEEPALIVE_RESPONSE_KEY:
                             break;
+                        // CheckStepProgress 讀 Plugin.Stage／Actions、寫 stepBlock；CheckDeaths 讀 Player.IsDead（原生）⇒ 排到框架執行緒。
                         case STEP_COMPLETED:
-                            stepConfirms[index] = true;
-                            CheckStepProgress();
+                            RunOnFramework(STEP_COMPLETED, () =>
+                            {
+                                stepConfirms[index] = true;
+                                CheckStepProgress();
+                            });
                             break;
                         case DEATH_KEY:
-                            deathConfirms[index] = true;
-                            CheckDeaths();
+                            RunOnFramework(DEATH_KEY, () =>
+                            {
+                                deathConfirms[index] = true;
+                                CheckDeaths();
+                            });
                             break;
                         case UNDEATH_KEY:
-                            deathConfirms[index] = false;
+                            RunOnFramework(UNDEATH_KEY, () => deathConfirms[index] = false);
                             break;
                         default:
                             ss.WriteString($"Unknown Message from {index}: {message}");
@@ -610,6 +743,7 @@ public static class MultiboxUtility
     {
         private static StreamString?            clientSS;
         private static CancellationTokenSource? clientCts;
+        private static Task?                    connectionTask;
 
         /// <summary>用戶端是否已建立串流(供 UI 顯示,不參與任何決策)。</summary>
         internal static bool Connected => clientSS != null;
@@ -621,8 +755,8 @@ public static class MultiboxUtility
         {
             if (on)
             {
-                clientCts = new CancellationTokenSource();
-                Task.Run(() => ClientConnectionThread(clientCts.Token), clientCts.Token);
+                clientCts      = new CancellationTokenSource();
+                connectionTask = Task.Run(() => ClientConnectionThread(clientCts.Token), clientCts.Token);
             }
             else
             {
@@ -640,7 +774,31 @@ public static class MultiboxUtility
             }
         }
 
-        private static async void ClientConnectionThread(CancellationToken ct)
+        /// <summary>卸載用:取消連線(連到主機的串流以這個 token 註冊了 Dispose),把連線迴圈放進 <paramref name="pending"/>。</summary>
+        /// <returns>用戶端原本有沒有在跑。</returns>
+        internal static bool Shutdown(List<Task> pending)
+        {
+            CancellationTokenSource? cts = clientCts;
+            if (cts == null)
+                return false;
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                ErrorLog($"Client shutdown cancel error: {ex.Message}");
+            }
+
+            clientCts = null;
+            if (connectionTask != null)
+                pending.Add(connectionTask);
+            connectionTask = null;
+            return true;
+        }
+
+        private static async Task ClientConnectionThread(CancellationToken ct)
         {
             try
             {
@@ -660,17 +818,10 @@ public static class MultiboxUtility
                 {
                     clientSS.WriteString(CLIENT_AUTH_KEY);
 
-                    // 🔴🔴 卸載期旁路:無延遲的 RunOnTick 在 Framework.IsFrameworkUnloading
-                    //    為真時不是排隊,而是直接轉呼叫 RunOnFrameworkThread,而後者在
-                    //    IsInFrameworkUpdateThread || IsFrameworkUnloading 時「就地在呼叫端
-                    //    執行緒執行」(本 pin Dalamud/Game/Framework.cs)。這一整支是
-                    //    async void,await ConnectToServerAsync 之後跑在執行緒池的執行緒上
-                    //    ⇒ 關遊戲那一瞬間委派會在那條執行緒上讀 Player.CID／Player.Name／
-                    //    Player.CurrentWorldId,也就是對 IObjectTable 每格重用、Address 就地
-                    //    改寫的共用包裝解參考。失敗形式是 AccessViolationException,
-                    //    而那在 .NET Core 是 corrupted-state exception,try/catch 攔不到。
-                    //    🔑 卸載期直接跳過:沒送出識別等同於「這次沒接上多開」,
-                    //    而多開本來就會在外掛卸載時整組收掉。
+                    // 🔴🔴 卸載期旁路(見 SkipDuringFrameworkUnload):無延遲的 RunOnTick 在 IsFrameworkUnloading 為真時就地在呼叫端
+                    //    執行緒執行。這一整支從 Task.Run 進來,await ConnectToServerAsync 之後跑在執行緒池的執行緒上
+                    //    ⇒ 關遊戲那一瞬間委派會在那條執行緒上讀 Player.CID／Player.Name／Player.CurrentWorldId(原生記憶體存取)。
+                    //    🔑 卸載期直接跳過:沒送出識別等同於「這次沒接上多開」,而多開本來就會在外掛卸載時整組收掉。
                     if (!SkipDuringFrameworkUnload("送出本機角色識別"))
                         _ = Svc.Framework.RunOnTick(() =>
                                                 {
@@ -692,12 +843,15 @@ public static class MultiboxUtility
                             case STEP_START:
                                 if (split.Length > 1 && int.TryParse(split[1], out int step))
                                 {
-                                    Plugin.Indexer = step;
-                                    stepBlock      = false;
-                                    // 📌 上游這裡是 `Stage = Idle; Stage = Reading_Path;`。本 fork 沒有
-                                    // Stage.Idle,而兩者在本 fork 的 setter 都不命中任何 case ⇒ 直接設
-                                    // Reading_Path 等價。🔴 不可改用 Stage.Stopped(會 StopAndResetALL)。
-                                    Plugin.Stage = Stage.Reading_Path;
+                                    RunOnFramework(STEP_START, () =>
+                                    {
+                                        Plugin.Indexer = step;
+                                        stepBlock      = false;
+                                        // 📌 上游這裡是 `Stage = Idle; Stage = Reading_Path;`。本 fork 沒有
+                                        // Stage.Idle,而兩者在本 fork 的 setter 都不命中任何 case ⇒ 直接設
+                                        // Reading_Path 等價。🔴 不可改用 Stage.Stopped(會 StopAndResetALL)。
+                                        Plugin.Stage = Stage.Reading_Path;
+                                    });
                                 }
 
                                 break;
@@ -707,14 +861,17 @@ public static class MultiboxUtility
                             case KEEPALIVE_RESPONSE_KEY:
                                 break;
                             case DUTY_QUEUE_KEY:
-                                QueueHelper.InvokeAcceptOnly();
+                                RunOnFramework(DUTY_QUEUE_KEY, QueueHelper.InvokeAcceptOnly);
                                 break;
                             case DUTY_EXIT_KEY:
-                                stepBlock = false;
-                                ExitDutyHelper.Invoke();
+                                RunOnFramework(DUTY_EXIT_KEY, () =>
+                                {
+                                    stepBlock = false;
+                                    ExitDutyHelper.Invoke();
+                                });
                                 break;
                             case PARTY_INVITE:
-                                SchedulerHelper.ScheduleAction("MultiboxClient PartyInvite Accept", () =>
+                                RunOnFramework(PARTY_INVITE, () => SchedulerHelper.ScheduleAction("MultiboxClient PartyInvite Accept", () =>
                                                                                                     {
                                                                                                         unsafe
                                                                                                         {
@@ -734,7 +891,7 @@ public static class MultiboxUtility
                                                                                                                 GenericHelpers.TryGetAddonByName("SelectYesno", out AtkUnitBase* addonSelectYesno) &&
                                                                                                                 GenericHelpers.IsAddonReady(addonSelectYesno))
                                                                                                             {
-                                                                                                                // 同上:500 毫秒重複排程 + AddonMaster 會繞過遊戲的防重按,
+                                                                                                                // 與主機端那一段相同：500 毫秒重複排程 + AddonMaster 會繞過遊戲的防重按,
                                                                                                                 // 「關閉中」那幾幀的重按只有 AddonPressGuard 擋得住。
                                                                                                                 // 順序:守衛擋著就連文字都不讀 → 讀提示 → U+FFFD 這一幀不碰 → 登記 → 按。
                                                                                                                 if (AddonPressGuard.IsHeld("SelectYesno", addonSelectYesno))
@@ -757,14 +914,14 @@ public static class MultiboxUtility
                                                                                                                 }
                                                                                                             }
                                                                                                         }
-                                                                                                    }, 500, false);
+                                                                                                    }, 500, false));
                                 break;
                             case PATH_STEPS:
                                 List<PathAction>? steps = JsonSerializer.Deserialize<List<PathAction>>(message[(split[0].Length + 1)..], BuildTab.jsonSerializerOptions);
                                 if (steps is { Count: > 0 })
                                 {
                                     DebugLog("setting steps from host");
-                                    Plugin.Actions = steps;
+                                    RunOnFramework(PATH_STEPS, () => Plugin.Actions = steps);
                                 }
 
                                 break;
@@ -785,11 +942,19 @@ public static class MultiboxUtility
             }
             finally
             {
-                Config.MultiBox = false;
+                // 這裡在上面兩個 catch 之外:setter 會一路走到 Set(false)(讀設定單例、收掉連線),擲出去就沒有人接。
+                try
+                {
+                    Config.MultiBox = false;
+                }
+                catch (Exception e)
+                {
+                    ErrorLog($"Client cleanup error: {e}");
+                }
             }
         }
 
-        private static async void ClientKeepAliveThread(CancellationToken ct)
+        private static async Task ClientKeepAliveThread(CancellationToken ct)
         {
             try
             {
@@ -836,13 +1001,16 @@ public static class MultiboxUtility
         }
     }
 
-    /// <summary>同一則卸載期訊息的重印間隔(毫秒)。</summary>
-    private const long UnloadLogIntervalMs = 10000;
+    /// <summary>連線迴圈跑在執行緒池：寫 <c>Plugin</c> 狀態、讀原生、按窗、呼叫別的插件一律經這裡排到框架執行緒。</summary>
+    /// <remarks>與 IPC 端點共用 <see cref="FrameworkWorkQueue"/>，照收到的順序執行（PATH_STEPS 必須先於 STEP_START 生效）。</remarks>
+    private static void RunOnFramework(string what, System.Action action) =>
+        FrameworkWorkQueue.Run(what, action, LogDrainFailure);
 
-    /// <summary>節流表上限,避免鍵意外發散時無限成長。</summary>
-    private const int MaxTrackedUnloadKeys = 32;
+    private static readonly System.Action<string, Exception> LogDrainFailure =
+        (what, e) => ErrorLog($"{what} failed on the framework thread: {e}");
 
-    private static readonly Dictionary<string, long> UnloadLogTimes = [];
+    /// <summary>同一則卸載期訊息每 10 秒重印一次;節流表上限 32 鍵,避免鍵意外發散時無限成長。</summary>
+    private static readonly KeyedLogThrottle UnloadLog = new(10000, 32);
 
     /// <summary>
     /// 判斷「現在是不是 Dalamud 卸載期,而且我不在 framework 執行緒上」。
@@ -852,43 +1020,24 @@ public static class MultiboxUtility
     /// 🔴 為什麼需要:<c>Svc.Framework.RunOnTick</c>(無 delay／delayTicks)與
     /// <c>RunOnFrameworkThread</c> 在 <c>IsFrameworkUnloading</c> 為真時<b>就地在呼叫端的
     /// 執行緒上執行</b>委派(本 pin <c>Dalamud/Game/Framework.cs</c>)——
-    /// 也就是說「丟回 framework 執行緒再讀原生狀態」這層保護,在關遊戲／停用外掛那一
-    /// 瞬間整個失效。AccessViolationException 在 .NET Core 是 corrupted-state exception,
-    /// <c>try</c>/<c>catch</c> 與 <c>HookSafety.ExecuteSafe</c> 都攔不到,使用者看到的是遊戲直接關掉。
-    /// <br/><br/>
-    /// 📌 <b>已經在 framework 執行緒上時一律回 false</b>(那本來就是安全的執行緒),
-    /// 所以非卸載期的行為與改動前逐字相同。
-    /// <br/><br/>
+    /// 「丟回 framework 執行緒再讀原生狀態」這層保護在關遊戲／停用外掛那一瞬間整個失效,
+    /// 而 AccessViolationException 攔不到,使用者看到的是遊戲直接關掉。
+    /// <para>
+    /// 📌 <b>已經在 framework 執行緒上時一律回 false</b>(那本來就是安全的執行緒)。
     /// 🔴 節流刻意<b>不用</b> <c>EzThrottler</c>:那是整個外掛共用的靜態 <c>Dictionary</c> 且零同步,
-    /// 而這條路徑跑在連線執行緒上,並行插入弄壞的是整張表 —— 連帶弄壞外掛裡所有模組的節流。
-    /// 所以自帶字典＋自己的鎖,而且<b>鎖內只碰字典</b>:不寫 log、不做 I/O。
-    /// <br/><br/>
-    /// 📌 診斷寫 Information:使用者跑 LogLevel 1,這一級一定收得到,又不會被 Debug 的數十萬行淹沒。
+    /// 而這條路徑跑在連線執行緒上;所以用自帶鎖的 <see cref="KeyedLogThrottle"/>。
+    /// 📌 診斷寫 Information:這是要使用者回報的診斷。
+    /// </para>
     /// </remarks>
     private static bool SkipDuringFrameworkUnload(string what)
     {
         if (!Svc.Framework.IsFrameworkUnloading || Svc.Framework.IsInFrameworkUpdateThread)
             return false;
 
-        if (ShouldLogUnload(what))
+        if (UnloadLog.ShouldLog(what))
             Svc.Log.Information($"[Multibox] Dalamud 正在卸載,已跳過「{what}」。卸載期的 RunOnTick 會就地在呼叫端的執行緒上執行,保護不了原生記憶體存取;此時多開功能失效可以接受,遊戲崩潰不行。");
 
         return true;
-    }
-
-    /// <summary>首次必放行,之後每 <see cref="UnloadLogIntervalMs"/> 毫秒放行一次。</summary>
-    private static bool ShouldLogUnload(string key)
-    {
-        long now = Environment.TickCount64;
-        lock (UnloadLogTimes)
-        {
-            if (UnloadLogTimes.TryGetValue(key, out long last) && now - last < UnloadLogIntervalMs)
-                return false;
-            if (UnloadLogTimes.Count >= MaxTrackedUnloadKeys && !UnloadLogTimes.ContainsKey(key))
-                UnloadLogTimes.Clear();
-            UnloadLogTimes[key] = now;
-            return true;
-        }
     }
 
     private static void DebugLog(string message) =>

@@ -6,6 +6,7 @@ using ECommons.LanguageHelpers;
 using ECommons.Throttlers;
 using Dalamud.Bindings.ImGui;
 using Serilog.Events;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -15,15 +16,25 @@ using static AutoDuty.Updater.GitHubHelper;
 namespace AutoDuty.Windows
 {
     using ECommons.DalamudServices;
+    using Helpers;
 
     internal static class LogTab
     {
-        internal static void Add(LogMessage message) => _logEntriesToAdd.Enqueue(message);
+        // 待加佇列只在記錄分頁畫出時才排乾；上限防分頁長期沒開時無限增長，超量丟最舊的。
+        private const int MaxPendingLogEntries = 5000;
+        private const int MaxLogEntries = 10000;
+
+        // 由 FileSystemWatcher 的執行緒池執行緒呼叫，消費端是框架執行緒的 Draw。
+        internal static void Add(LogMessage message)
+        {
+            _logEntriesToAdd.Enqueue(message);
+            while (_logEntriesToAdd.Count > MaxPendingLogEntries && _logEntriesToAdd.TryDequeue(out _)) { }
+        }
 
         private static Task<UserCode?>? _taskUserCode = null;
         private static Task<PollResponseClass?>? _taskPollResponse = null;
         private static Task<string?>? _taskSubmitIssue = null;
-        private static readonly Queue<LogMessage> _logEntriesToAdd = [];
+        private static readonly ConcurrentQueue<LogMessage> _logEntriesToAdd = new();
         private static string _titleInput = $"[Bug] ";
         private static string _whatHappenedInput = string.Empty;
         private static string _reproStepsInput = string.Empty;
@@ -33,7 +44,7 @@ namespace AutoDuty.Windows
         private static ImGuiWindowFlags _imGuiWindowFlags = ImGuiWindowFlags.None;
         private static bool _copied = false;
         private static bool _clearedDataAfterPopupClose = true;
-        public static async void Draw()
+        public static void Draw()
         {
             if (MainWindow.CurrentTabName != "Log")
                 MainWindow.CurrentTabName = "Log";
@@ -100,7 +111,7 @@ namespace AutoDuty.Windows
                 ImGui.EndPopup();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Click to open the Create Issue popup (after authenticating with github) to fill in the form and submit and issue to the Repo".Loc());
+                ImGuiEx.SetTooltip("Click to open the Create Issue popup (after authenticating with github) to fill in the form and submit and issue to the Repo".Loc());
             ImGui.SameLine();
             ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
             if (ImGuiEx.EnumCombo("##LogEventLevel", ref Plugin.Configuration.LogEventLevel))
@@ -116,7 +127,8 @@ namespace AutoDuty.Windows
 
             if (Plugin.Configuration.LogEventLevel < LogEventLevel.Information)
             {
-                ImGui.TextWrapped("AutoDuty can't change the log level dalamud uses. To see debug related things, you have to go in the dalamud log \"/xllog\" and set the appropriate level in the top left.".Loc());
+                ImGui.TextColored(ImGuiColors.DalamudYellow, "Also set Dalamud's own log level in /xllog".Loc());
+                ImGuiHelper.HelpMarkerAllowWhenDisabled("AutoDuty can't change the log level dalamud uses. To see debug related things, you have to go in the dalamud log \"/xllog\" and set the appropriate level in the top left.".Loc());
             }
 
             ImGuiEx.Spacing();
@@ -126,13 +138,15 @@ namespace AutoDuty.Windows
 
             if (EzThrottler.Throttle("AddLogEntries", 25))
             {
-                while (_logEntriesToAdd.Count != 0)
+                while (_logEntriesToAdd.TryDequeue(out var logEntry))
                 {
-                    var logEntry = _logEntriesToAdd.Dequeue();
                     if (logEntry == null)
-                        return;
+                        continue;
                     Plugin.DalamudLogEntries.Add(logEntry);
                 }
+                var excess = Plugin.DalamudLogEntries.Count - MaxLogEntries;
+                if (excess > 0)
+                    Plugin.DalamudLogEntries.RemoveRange(0, excess);
             }
             if (Plugin.Configuration.AutoScroll && ImGui.GetScrollY() >= ImGui.GetScrollMaxY())
                 ImGui.SetScrollHereY(1.0f);
@@ -225,9 +239,12 @@ namespace AutoDuty.Windows
             ImGui.InputText("##TitleInput", ref _titleInput, 500);
             ImGui.Separator();
             ImGui.NewLine();
-            ImGui.TextWrapped("Please make sure someone else hasn't reported the same bug by going to the issues page and searching for a similar issue. If you find a similar issue, please react to the initial post with 👍 to increase its priority.".Loc());
+            ImGui.TextColored(ImGuiHelper.LinkColor, "Search the issues page for the same bug first (click to open)".Loc());
+            if (ImGui.IsItemHovered())
+                ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
             if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
                 GenericHelpers.ShellStart("https://github.com/ffxiv-tc-port/AutoDuty/issues");
+            ImGuiHelper.HelpMarkerAllowWhenDisabled("Please make sure someone else hasn't reported the same bug by going to the issues page and searching for a similar issue. If you find a similar issue, please react to the initial post with 👍 to increase its priority.".Loc());
             ImGui.NewLine();
             ImGui.TextWrapped("What Happened?".Loc());
             ImGui.SameLine(0, 5);

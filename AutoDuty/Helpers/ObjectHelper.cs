@@ -27,11 +27,8 @@ namespace AutoDuty.Helpers
         // 移動目標用）。
         internal static bool TryGetObjectByDataId(uint dataId, out IGameObject? gameObject) => (gameObject = Svc.Objects.Where(x => x.BaseId == dataId).OrderByDescending(x => x.IsTargetable).ThenBy(GetDistanceToPlayer).FirstOrDefault()) != null;
 
-        // ⚠️ 不要把 IGameObject 捕獲進 TaskManager 的閉包跨幀用。
-        // Dalamud 的 GameObject.Address 在建構時就凍結、永不重新解析
-        // (GameObject.cs:137-139),而 IGameObject.IsValid() 只檢查「玩家有沒有登入」、
-        // 完全不驗證位址(GameObject.cs:170-177)。所以存 IGameObject == 存一根原生指標,
-        // 而排隊中的任務是在「後面的幀」才執行、甚至會反覆重跑很多幀。
+        // ⚠️ 不要把 IGameObject 捕獲進 TaskManager 的閉包跨幀用:包裝是共用的、位址會被就地改寫,
+        // IsValid() 只檢查「玩家有沒有登入」,而排隊中的任務是在「後面的幀」才執行、甚至會反覆重跑很多幀。
         // 正解:閉包只捕獲 GameObjectId,每次執行時用 ResolveObject 重查物件表,
         // 查不到就中止該行為(fail-closed)。
         internal static bool TryGetObjectIdByDataId(uint dataId, out ulong? objectId)
@@ -47,6 +44,28 @@ namespace AutoDuty.Helpers
         internal static List<IGameObject>? GetObjectsByObjectKind(ObjectKind objectKind) => [.. Svc.Objects.OrderBy(GetDistanceToPlayer).Where(o => o.ObjectKind == objectKind)];
 
         internal static IGameObject? GetObjectByObjectKind(ObjectKind objectKind) => Svc.Objects.OrderBy(GetDistanceToPlayer).FirstOrDefault(o => o.ObjectKind == objectKind);
+
+        /// <summary>
+        /// 距離小於 <paramref name="maxDistance"/> 的該種物件裡最近的一個；沒有回 null。單趟走訪、不排序不配清單（每幀路徑用）。
+        /// 同距離取物件表裡先出現的那個（和 OrderBy 穩定排序後取第一個相同）。回傳值只在當幀有效。
+        /// </summary>
+        internal static IGameObject? GetNearestObjectByObjectKindWithin(ObjectKind objectKind, float maxDistance)
+        {
+            IGameObject? nearest = null;
+            float nearestDistance = maxDistance;
+            foreach (IGameObject o in Svc.Objects)
+            {
+                if (o.ObjectKind != objectKind)
+                    continue;
+                float distance = GetDistanceToPlayer(o);
+                if (distance < nearestDistance)
+                {
+                    nearest = o;
+                    nearestDistance = distance;
+                }
+            }
+            return nearest;
+        }
 
         internal static List<IGameObject>? GetObjectsByRadius(float radius) => [.. Svc.Objects.OrderBy(GetDistanceToPlayer).Where(o => GetDistanceToPlayer(o) <= radius)];
 
@@ -67,6 +86,52 @@ namespace AutoDuty.Helpers
         internal static IGameObject? GetObjectByNameAndRadius(string objectName) => Svc.Objects.OrderBy(GetDistanceToPlayer).FirstOrDefault(g => g.Name.TextValue.Equals(objectName, StringComparison.CurrentCultureIgnoreCase) && Vector3.Distance(Player.Object.Position, g.Position) <= 10);
 
         internal static IBattleChara? GetBossObject(int radius = 100) => GetObjectsByRadius(radius)?.OfType<IBattleChara>().FirstOrDefault(b => IsBossFromIcon(b) || BossMod_IPCSubscriber.HasModuleByDataId(b.BaseId));
+
+        /// <summary>
+        /// 王步驟用的選王：只收活著的敵人；有首領圖示的優先，其次離王點近的。
+        /// BMR 也替雜兵群寫模組（例：披雪大冰壁的冰元精），只看「有模組」會在小怪區選到雜兵。
+        /// <paramref name="pointRadius"/> &gt; 0 且王點非零時，另限離王點這麼近。
+        /// </summary>
+        internal static IBattleChara? GetBossObjectForStep(Vector3 bossPoint, float playerRadius, float pointRadius)
+        {
+            bool hasPoint = bossPoint != Vector3.Zero;
+            IBattleChara? best = null;
+            bool bestIcon = false;
+            float bestDist = float.MaxValue;
+            foreach (IGameObject o in Svc.Objects)
+            {
+                if (o is not IBattleNpc { BattleNpcKind: BattleNpcSubKind.Enemy, IsDead: false } npc || GetDistanceToPlayer(o) > playerRadius)
+                    continue;
+                bool icon = IsBossFromIcon(npc);
+                if (!icon && !BossMod_IPCSubscriber.HasModuleByDataId(npc.BaseId))
+                    continue;
+                float dist = hasPoint ? Vector3.Distance(npc.Position, bossPoint) : GetDistanceToPlayer(o);
+                if (hasPoint && pointRadius > 0 && dist > pointRadius)
+                    continue;
+                if (best == null || (icon && !bestIcon) || (icon == bestIcon && dist < bestDist))
+                {
+                    best = npc;
+                    bestIcon = icon;
+                    bestDist = dist;
+                }
+            }
+            return best;
+        }
+
+        /// <summary>王點附近（<paramref name="pointRadius"/> 內）是否還有活著、而且是首領圖示或與 <paramref name="baseId"/> 同種的敵人。</summary>
+        internal static bool LiveBossNearPoint(Vector3 bossPoint, float pointRadius, uint baseId)
+        {
+            bool hasPoint = bossPoint != Vector3.Zero;
+            foreach (IGameObject o in Svc.Objects)
+            {
+                if (o is not IBattleNpc { BattleNpcKind: BattleNpcSubKind.Enemy, IsDead: false } npc
+                    || (hasPoint ? Vector3.Distance(npc.Position, bossPoint) : GetDistanceToPlayer(o)) > pointRadius)
+                    continue;
+                if ((baseId != 0 && npc.BaseId == baseId) || IsBossFromIcon(npc))
+                    return true;
+            }
+            return false;
+        }
 
         internal static unsafe float GetDistanceToPlayer(IGameObject gameObject) => GetDistanceToPlayer(gameObject.Position);
 

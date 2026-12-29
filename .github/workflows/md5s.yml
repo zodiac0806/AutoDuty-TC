@@ -8,7 +8,7 @@
 # 在這支 workflow 之前，這件事完全靠人記得。
 #
 # 上游 erdelf 有等價的 .github/workflows/md5filecreation.yml，但它綁在
-# pull_request_target closed（上游走 PR 流程），而本 fork 是直接推 tc-7.20，
+# pull_request_target closed（上游走 PR 流程），而本 fork 是直接推 tc-7.30，
 # 所以改成 push 觸發；雜湊計算也換成讀 git blob（理由見 generate_md5s.py 的檔頭）。
 #
 # 🔴 不會無限迴圈，兩道各自獨立的保險：
@@ -19,31 +19,33 @@ name: 重算路徑檔派送清單
 on:
   push:
     branches:
-      - 'tc-7.20'
+      - 'tc-*'
     paths:
       - 'AutoDuty/Paths/**'
   workflow_dispatch:
 
 # 排隊不取消：被取消的那一輪等於「這批路徑改動沒進清單」，而且是靜默的。
 concurrency:
-  group: md5s-tc-7.20
+  group: md5s-tc-7.30
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   md5s:
+    permissions:
+      contents: write
     name: 重算 md5s.json
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: tc-7.20
+          ref: tc-7.30
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
@@ -72,12 +74,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if git diff --quiet -- AutoDuty/Resources/md5s.json; then
+          # 已刪清單（removed_paths.json）由同一支腳本一起維護，兩份一起看、一起寫回。
+          if git diff --quiet -- AutoDuty/Resources/md5s.json AutoDuty/Resources/removed_paths.json; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "清單已是最新，什麼都不做。" | tee -a "$GITHUB_STEP_SUMMARY"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
-            git diff --stat -- AutoDuty/Resources/md5s.json
+            git diff --stat -- AutoDuty/Resources/md5s.json AutoDuty/Resources/removed_paths.json
           fi
 
       - name: commit + push
@@ -88,16 +91,22 @@ jobs:
           git config user.name "Claude Sonnet 5"
           git config user.email "noreply@anthropic.com"
 
-          # 只 add 這一個檔。多 add 一個對不上的路徑會讓整批都不進暫存區，
+          # 只 add 這兩個追蹤中的檔。多 add 一個對不上的路徑會讓整批都不進暫存區，
           # 而後面的 commit 照樣成功、產出一顆內容不全的 commit。
-          git add -- AutoDuty/Resources/md5s.json
+          git add -- AutoDuty/Resources/md5s.json AutoDuty/Resources/removed_paths.json
 
-          # 🔴 只准動這一個檔。真的動到別的，寧可停下來。
+          # 🔴 只准動這兩個檔。真的動到別的，寧可停下來。
           touched="$(git diff --cached --name-only)"
-          if [ "$touched" != "AutoDuty/Resources/md5s.json" ]; then
-            echo "::error title=改動範圍不對::$touched"
+          if [ -z "$touched" ]; then
+            echo "::error title=沒有暫存到任何檔::git add 沒有生效"
             exit 1
           fi
+          for f in $touched; do
+            case "$f" in
+              AutoDuty/Resources/md5s.json|AutoDuty/Resources/removed_paths.json) ;;
+              *) echo "::error title=改動範圍不對::$touched"; exit 1 ;;
+            esac
+          done
 
           # 主旨會被 changelog 逐字讀，所以走檔案不用 -m 接中文。
           printf '%s\n' "自動重算路徑檔派送清單 md5s.json" > "$RUNNER_TEMP/md5-msg.txt"
@@ -114,13 +123,13 @@ jobs:
 
           pushed=0
           for attempt in 1 2 3; do
-            if git push origin HEAD:tc-7.20; then
+            if git push origin HEAD:tc-7.30; then
               echo "第 $attempt 次嘗試推送成功"
               pushed=1
               break
             fi
             echo "推送被拒（遠端有新 commit），rebase 後重試"
-            git pull --rebase origin tc-7.20
+            git pull --rebase origin tc-7.30
           done
           if [ "$pushed" != 1 ]; then
             echo "::error title=push 連續三次失敗::清單沒有更新"
@@ -135,3 +144,4 @@ jobs:
 
 # workflow re-registration trigger 2026-09-16T11:28:09Z
 # workflow re-registration trigger 2026-09-16T19:57:25Z
+# workflow re-registration trigger 2026-10-26T17:21:28Z

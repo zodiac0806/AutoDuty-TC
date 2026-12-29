@@ -94,7 +94,9 @@ namespace AutoDuty.Windows
                     Patcher.Patch(ImGui.IsMouseClicked(ImGuiMouseButton.Right));
             }
             bool showJobSelection = _selectedDutyPath is { container.Paths.Count: > 1 };
-            ImGui.BeginTable("##PathTabContent", _selectedDutyPath != null ? 2 : 1);
+            // 回 false＝表格被裁掉:內容不畫、也不 EndTable(兩個 EndTable 都在這之後)。
+            if (!ImGui.BeginTable("##PathTabContent", _selectedDutyPath != null ? 2 : 1))
+                return;
 
             ImGuiStylePtr style = ImGui.GetStyle();
             ImGui.PushStyleColor(ImGuiCol.ChildBg, style.Colors[(int)ImGuiCol.FrameBg]);
@@ -144,7 +146,7 @@ namespace AutoDuty.Windows
                                 continue;
 
                             // 版本/備註只讀背景預讀好的 Meta。直接碰 path.PathFile 會觸發延遲載入，
-                            // 等於在開啟路徑分頁的第一幀，於主執行緒讀完並反序列化全部 271 個 path json。
+                            // 等於在開啟路徑分頁的第一幀，於主執行緒讀完並反序列化全部 path json。
                             PathFileMetaData? meta = path.Meta;
 
                             if (ImGui.Selectable("###PathList" + path.FileName, path == _selectedDutyPath))
